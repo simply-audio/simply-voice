@@ -24,10 +24,28 @@ pub trait TtsProvider: Send + Sync {
 }
 
 /// A voice available from a TTS provider.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Voice {
     /// Provider-specific voice ID.
     pub id: String,
     /// Human-readable name.
     pub name: String,
+    /// BCP 47 language tag (e.g. `"en-US"`, `"fr"`), when the provider reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// Voice gender (e.g. `"female"`, `"male"`, `"neutral"`), when the provider reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gender: Option<String>,
+}
+
+impl Voice {
+    /// A voice known only by its provider ID and display name.
+    pub fn new(id: impl Into<String>, name: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            language: None,
+            gender: None,
+        }
+    }
 }

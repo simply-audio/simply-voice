@@ -37,7 +37,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
-use super::voxtral::{DEFAULT_BASE_URL, DEFAULT_TTS_MODEL};
+use super::voxtral::{DEFAULT_BASE_URL, DEFAULT_TTS_MODEL, DEFAULT_VOICE};
 use super::realtime_ws::{self, error_message, Ws};
 use crate::audio::{AudioChunk, AudioEncoding, AudioFormat};
 use crate::provider::streaming_tts::SESSION_CHANNEL;
@@ -124,13 +124,12 @@ impl VoxtralRealtimeTts {
 #[async_trait]
 impl StreamingTts for VoxtralRealtimeTts {
     async fn open(&self, cfg: StreamingTtsConfig) -> Result<TtsSession> {
-        let mut session = json!({
+        let voice = if cfg.voice.is_empty() { DEFAULT_VOICE } else { cfg.voice.as_str() };
+        let session = json!({
+            "voice": voice,
             "streaming_mode": self.streaming_mode.as_str(),
             "response_format": "pcm",
         });
-        if !cfg.voice.is_empty() {
-            session["voice"] = json!(cfg.voice);
-        }
         let dial = Arc::new(Dial {
             url: self.url(),
             api_key: self.api_key.clone(),
@@ -775,6 +774,15 @@ mod tests {
         drop(listener);
         let tts = VoxtralRealtimeTts::local(url);
         assert!(tts.open(StreamingTtsConfig::default()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn empty_voice_uses_fixed_english_default() {
+        let server = FakeServer::start(vec![Mode::Echo]).await;
+        let tts = VoxtralRealtimeTts::local(&server.url);
+        let (_format, _tx, _rx) = tts.open(StreamingTtsConfig::default()).await.unwrap();
+        let log = server.log.lock().unwrap();
+        assert_eq!(log[0].1["session"]["voice"], DEFAULT_VOICE);
     }
 
     #[test]

@@ -221,10 +221,10 @@ impl TtsProvider for ElevenLabsProvider {
             .map(|arr| {
                 arr.iter()
                     .filter_map(|v| {
-                        Some(Voice {
-                            id: v["voice_id"].as_str()?.to_string(),
-                            name: v["name"].as_str()?.to_string(),
-                        })
+                        Some(Voice::new(
+                            v["voice_id"].as_str()?,
+                            v["name"].as_str()?,
+                        ))
                     })
                     .collect()
             })

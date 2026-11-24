@@ -334,7 +334,7 @@ impl TtsProvider for GeminiProvider {
 
     async fn voices(&self) -> Result<Vec<Voice>> {
         Ok(PREBUILT_VOICES.iter()
-            .map(|(id, name)| Voice { id: id.to_string(), name: name.to_string() })
+            .map(|(id, name)| Voice::new(*id, *name))
             .collect())
     }
 }

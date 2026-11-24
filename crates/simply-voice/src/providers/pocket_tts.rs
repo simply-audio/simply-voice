@@ -519,10 +519,7 @@ impl TtsProvider for PocketTtsProvider {
         let custom = self.custom_voices().into_iter().map(|(stem, _)| stem);
         Ok(stock
             .chain(custom)
-            .map(|name| Voice {
-                id: name.clone(),
-                name,
-            })
+            .map(|name| Voice::new(name.clone(), name))
             .collect())
     }
 }

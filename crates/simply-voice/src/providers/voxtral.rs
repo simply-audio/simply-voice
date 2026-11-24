@@ -28,6 +28,14 @@ pub(crate) const DEFAULT_STT_MODEL: &str = "voxtral-mini-transcribe-realtime-3";
 /// ([`VoxtralRealtimeTts`](super::VoxtralRealtimeTts)) both serve it, and it
 /// takes Voxtral 2's voices as well as its own.
 pub(crate) const DEFAULT_TTS_MODEL: &str = "voxtral-mini-tts-3-0";
+/// Default English voice when callers pass an empty voice ID: Sheila
+/// (`en-US`, female), Mistral's documented Voxtral TTS 3 preset.
+pub(crate) const DEFAULT_VOICE: &str = "voice_478";
+
+/// Maximum voices requested per page (Mistral's documented cap is 100).
+const VOICES_PAGE_SIZE: usize = 100;
+/// Guard against a misbehaving server repeating pagination cursors forever.
+const MAX_VOICE_PAGES: usize = 100;
 
 pub struct VoxtralProvider {
     client: Client,
@@ -90,6 +98,135 @@ impl VoxtralProvider {
     fn http_url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url.trim_end_matches('/'))
     }
+
+    /// Cursor-paginated voice list (`GET /v2/audio/voices`). Returns `Ok(None)`
+    /// when the server answers 404 or 405 so callers can fall back to the
+    /// legacy `/v1/audio/voices` endpoint.
+    async fn voices_v2(&self) -> Result<Option<Vec<Voice>>> {
+        let mut voices = Vec::new();
+        let mut page_token: Option<String> = None;
+
+        for _ in 0..MAX_VOICE_PAGES {
+            let mut url = reqwest::Url::parse(&self.http_url("/v2/audio/voices"))?;
+            {
+                let mut pairs = url.query_pairs_mut();
+                pairs.append_pair("page_size", &VOICES_PAGE_SIZE.to_string());
+                if let Some(ref token) = page_token {
+                    pairs.append_pair("page_token", token);
+                }
+            }
+
+            let mut req = self.client.get(url);
+            if !self.api_key.is_empty() {
+                req = req.bearer_auth(&self.api_key);
+            }
+
+            let resp = req.send().await?;
+            let status = resp.status();
+            if page_token.is_none()
+                && (status == reqwest::StatusCode::NOT_FOUND
+                    || status == reqwest::StatusCode::METHOD_NOT_ALLOWED)
+            {
+                return Ok(None);
+            }
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                anyhow::bail!("Voxtral voices error ({status}): {body}");
+            }
+
+            let json: Value = resp.json().await?;
+            let items = json["data"]
+                .as_array()
+                .or_else(|| json["items"].as_array());
+            if let Some(arr) = items {
+                voices.extend(arr.iter().filter_map(parse_voice));
+            }
+
+            match json["next_page_token"].as_str().filter(|s| !s.is_empty()) {
+                Some(next) if page_token.as_deref() != Some(next) => {
+                    page_token = Some(next.to_string());
+                }
+                _ => break,
+            }
+        }
+
+        Ok(Some(voices))
+    }
+
+    /// Offset-paginated voice list (`GET /v1/audio/voices`), used as fallback
+    /// for servers that do not expose `/v2/audio/voices`.
+    async fn voices_v1(&self) -> Result<Vec<Voice>> {
+        let mut voices = Vec::new();
+        let mut offset = 0usize;
+
+        for _ in 0..MAX_VOICE_PAGES {
+            let mut url = reqwest::Url::parse(&self.http_url("/v1/audio/voices"))?;
+            url.query_pairs_mut()
+                .append_pair("limit", &VOICES_PAGE_SIZE.to_string())
+                .append_pair("offset", &offset.to_string());
+
+            let mut req = self.client.get(url);
+            if !self.api_key.is_empty() {
+                req = req.bearer_auth(&self.api_key);
+            }
+
+            let resp = req.send().await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = resp.text().await.unwrap_or_default();
+                anyhow::bail!("Voxtral voices error ({status}): {body}");
+            }
+
+            let json: Value = resp.json().await?;
+            let Some(arr) = json["items"].as_array() else {
+                break;
+            };
+            if arr.is_empty() {
+                break;
+            }
+            let count = arr.len();
+            voices.extend(arr.iter().filter_map(parse_voice));
+            offset += count;
+
+            if let Some(total) = json["total"].as_u64() {
+                if offset >= total as usize {
+                    break;
+                }
+            } else if let (Some(page), Some(total_pages)) =
+                (json["page"].as_u64(), json["total_pages"].as_u64())
+            {
+                if page >= total_pages {
+                    break;
+                }
+            } else if count < VOICES_PAGE_SIZE {
+                break;
+            }
+        }
+
+        Ok(voices)
+    }
+}
+
+fn parse_voice(v: &Value) -> Option<Voice> {
+    let id = v["id"].as_str()?.to_string();
+    let name = v["name"].as_str()?.to_string();
+    let language = v["languages"].as_array().and_then(|arr| {
+        arr.iter()
+            .filter_map(|s| s.as_str().map(str::trim))
+            .find(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    let gender = v["gender"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    Some(Voice {
+        id,
+        name,
+        language,
+        gender,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -252,12 +389,9 @@ impl SttProvider for VoxtralProvider {
 impl TtsProvider for VoxtralProvider {
     async fn synthesize(&self, text: &str, voice: &str) -> Result<Audio> {
         let voice_id = if voice.is_empty() {
-            // Default voice — fetch first available
-            let voices = self.voices().await.unwrap_or_default();
-            voices.first().map(|v| v.id.clone())
-                .ok_or_else(|| anyhow::anyhow!("no voices available, create one via /v1/audio/voices"))?
+            DEFAULT_VOICE
         } else {
-            voice.to_string()
+            voice
         };
 
         let body = json!({
@@ -317,6 +451,7 @@ impl TtsProvider for VoxtralProvider {
             let body = json!({
                 "model": model,
                 "input": full_text,
+                "voice": DEFAULT_VOICE,
                 "response_format": "pcm",
             });
 
@@ -351,27 +486,308 @@ impl TtsProvider for VoxtralProvider {
     }
 
     async fn voices(&self) -> Result<Vec<Voice>> {
-        let mut req = self.client.get(self.http_url("/v1/audio/voices"));
-        if !self.api_key.is_empty() {
-            req = req.bearer_auth(&self.api_key);
+        if let Some(voices) = self.voices_v2().await? {
+            return Ok(voices);
         }
+        self.voices_v1().await
+    }
+}
 
-        let resp = req.send().await?;
-        let json: Value = resp.json().await?;
-        let voices = json["items"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|v| {
-                        Some(Voice {
-                            id: v["id"].as_str()?.to_string(),
-                            name: v["name"].as_str()?.to_string(),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
 
-        Ok(voices)
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    #[derive(Debug, Clone)]
+    struct RecordedRequest {
+        method: String,
+        target: String,
+        body: String,
+    }
+
+    type Handler = Arc<dyn Fn(&RecordedRequest) -> (u16, String) + Send + Sync>;
+
+    struct FakeHttpServer {
+        url: String,
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+    }
+
+    impl FakeHttpServer {
+        async fn start<F>(handler: F) -> Self
+        where
+            F: Fn(&RecordedRequest) -> (u16, String) + Send + Sync + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let reqs = Arc::clone(&requests);
+            let handler: Handler = Arc::new(handler);
+
+            tokio::spawn(async move {
+                while let Ok((mut stream, _)) = listener.accept().await {
+                    let reqs = Arc::clone(&reqs);
+                    let handler = Arc::clone(&handler);
+                    tokio::spawn(async move {
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        let header_end = loop {
+                            let n = match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos;
+                            }
+                        };
+                        let headers = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                        let content_length: usize = headers
+                            .lines()
+                            .skip(1)
+                            .find_map(|line| {
+                                let (k, v) = line.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        let body_start = header_end + 4;
+                        while buf.len() < body_start + content_length {
+                            let n = match stream.read(&mut chunk).await {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => n,
+                            };
+                            buf.extend_from_slice(&chunk[..n]);
+                        }
+                        let mut first = headers.lines().next().unwrap_or("").split_whitespace();
+                        let method = first.next().unwrap_or("").to_string();
+                        let target = first.next().unwrap_or("").to_string();
+                        let body = String::from_utf8_lossy(
+                            &buf[body_start..(body_start + content_length).min(buf.len())],
+                        )
+                        .to_string();
+                        let rec = RecordedRequest { method, target, body };
+                        reqs.lock().unwrap().push(rec.clone());
+
+                        let (status, resp_body) = handler(&rec);
+                        let reason = match status {
+                            200 => "OK",
+                            404 => "Not Found",
+                            _ => "Error",
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                            resp_body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    });
+                }
+            });
+
+            Self {
+                url: format!("http://{addr}"),
+                requests,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn voices_reads_all_v2_pages_with_language_and_gender() {
+        let server = FakeHttpServer::start(|req| match req.target.as_str() {
+            "/v2/audio/voices?page_size=100" => (
+                200,
+                json!({
+                    "data": [
+                        {
+                            "id": "voice_478",
+                            "name": "Sheila",
+                            "languages": ["en-US"],
+                            "gender": "female",
+                            "type": "preset"
+                        },
+                        {
+                            "id": "voice_485",
+                            "name": "Rob",
+                            "languages": ["en-US", "en"],
+                            "gender": "MALE",
+                            "type": "preset"
+                        }
+                    ],
+                    "next_page_token": "tok_page_2"
+                })
+                .to_string(),
+            ),
+            "/v2/audio/voices?page_size=100&page_token=tok_page_2" => (
+                200,
+                json!({
+                    "data": [
+                        {
+                            "id": "voice_592",
+                            "name": "Marie",
+                            "languages": ["fr"],
+                            "gender": "female",
+                            "type": "preset"
+                        },
+                        {
+                            "id": "custom_1",
+                            "name": "My Clone",
+                            "languages": [],
+                            "gender": null,
+                            "type": "custom"
+                        }
+                    ],
+                    "next_page_token": null
+                })
+                .to_string(),
+            ),
+            other => (404, json!({ "error": other }).to_string()),
+        })
+        .await;
+
+        let provider = VoxtralProvider::local(&server.url);
+        let voices = provider.voices().await.unwrap();
+
+        assert_eq!(
+            voices,
+            vec![
+                Voice {
+                    id: "voice_478".into(),
+                    name: "Sheila".into(),
+                    language: Some("en-US".into()),
+                    gender: Some("female".into()),
+                },
+                Voice {
+                    id: "voice_485".into(),
+                    name: "Rob".into(),
+                    language: Some("en-US".into()),
+                    gender: Some("male".into()),
+                },
+                Voice {
+                    id: "voice_592".into(),
+                    name: "Marie".into(),
+                    language: Some("fr".into()),
+                    gender: Some("female".into()),
+                },
+                Voice::new("custom_1", "My Clone"),
+            ]
+        );
+        let reqs = server.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs.iter().all(|r| r.method == "GET"));
+    }
+
+    #[tokio::test]
+    async fn voices_falls_back_to_paginated_v1_when_v2_is_missing() {
+        let server = FakeHttpServer::start(|req| match req.target.as_str() {
+            t if t.starts_with("/v2/audio/voices") => (404, json!({"detail": "Not Found"}).to_string()),
+            "/v1/audio/voices?limit=100&offset=0" => (
+                200,
+                json!({
+                    "items": [
+                        {
+                            "id": "voice_478",
+                            "name": "Sheila",
+                            "languages": ["en-US"],
+                            "gender": "female"
+                        },
+                        {
+                            "id": "voice_1787",
+                            "name": "Mary",
+                            "languages": ["en-GB"],
+                            "gender": "female"
+                        }
+                    ],
+                    "page": 1,
+                    "page_size": 2,
+                    "total": 3,
+                    "total_pages": 2
+                })
+                .to_string(),
+            ),
+            "/v1/audio/voices?limit=100&offset=2" => (
+                200,
+                json!({
+                    "items": [
+                        {
+                            "id": "gb_jane_neutral",
+                            "name": "Jane",
+                            "languages": ["en"],
+                            "gender": "NEUTRAL"
+                        }
+                    ],
+                    "page": 2,
+                    "page_size": 2,
+                    "total": 3,
+                    "total_pages": 2
+                })
+                .to_string(),
+            ),
+            other => (404, json!({ "error": other }).to_string()),
+        })
+        .await;
+
+        let provider = VoxtralProvider::local(&server.url);
+        let voices = provider.voices().await.unwrap();
+
+        assert_eq!(voices.len(), 3);
+        assert_eq!(voices[0].id, "voice_478");
+        assert_eq!(voices[0].language.as_deref(), Some("en-US"));
+        assert_eq!(voices[0].gender.as_deref(), Some("female"));
+        assert_eq!(voices[2].id, "gb_jane_neutral");
+        assert_eq!(voices[2].language.as_deref(), Some("en"));
+        assert_eq!(voices[2].gender.as_deref(), Some("neutral"));
+    }
+
+    #[tokio::test]
+    async fn synthesize_and_stream_use_fixed_english_default_when_voice_empty() {
+        let pcm_f32: Vec<u8> = [0.25f32, -0.25f32]
+            .iter()
+            .flat_map(|s| s.to_le_bytes())
+            .collect();
+        let audio_b64 = STANDARD.encode(&pcm_f32);
+
+        let server = FakeHttpServer::start(move |req| match req.target.as_str() {
+            "/v1/audio/speech" => (200, json!({ "audio_data": audio_b64 }).to_string()),
+            other => (404, json!({ "error": other }).to_string()),
+        })
+        .await;
+
+        let provider = VoxtralProvider::local(&server.url);
+
+        // Empty voice -> fixed English default (no /audio/voices call).
+        let audio = provider.synthesize("Hello", "").await.unwrap();
+        assert_eq!(audio.data, pcm_f32);
+
+        // Explicit voice is preserved.
+        let _ = provider.synthesize("Bonjour", "voice_592").await.unwrap();
+
+        // Stream (REST fallback) also sends fixed English default.
+        let (tx, mut rx) = TtsProvider::stream(&provider).await.unwrap();
+        tx.send("Hi there".into()).await.unwrap();
+        drop(tx);
+        let chunk = rx.recv().await.unwrap();
+        assert!(!chunk.data.is_empty());
+
+        let reqs = server.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3, "must not call /audio/voices to pick a default");
+        assert!(reqs.iter().all(|r| r.method == "POST"));
+        let body0: Value = serde_json::from_str(&reqs[0].body).unwrap();
+        let body1: Value = serde_json::from_str(&reqs[1].body).unwrap();
+        let body2: Value = serde_json::from_str(&reqs[2].body).unwrap();
+        assert_eq!(body0["voice"], DEFAULT_VOICE);
+        assert_eq!(body1["voice"], "voice_592");
+        assert_eq!(body2["voice"], DEFAULT_VOICE);
+    }
+
+    #[test]
+    fn voice_serde_is_backwards_compatible() {
+        let old_json = r#"{"id":"v1","name":"Alice"}"#;
+        let v: Voice = serde_json::from_str(old_json).unwrap();
+        assert_eq!(v, Voice::new("v1", "Alice"));
+        assert_eq!(serde_json::to_string(&v).unwrap(), old_json);
     }
 }
