@@ -27,6 +27,7 @@ simply-voice ├─ StreamingTts ─── open(cfg) → (format, text in, audio
 * **The session stays usable** after a cancel or an error. Dropping the sender speaks what is queued, then closes the receiver. Keep reading events: a full event channel holds the session up, cancels included.
 * **`VoxtralRealtimeTts`** (feature `voxtral`) streams for real over Mistral's realtime WebSocket: audio can start before the flush, and a cancel swaps in a spare connection opened in advance. Audio is float32 mono 24 kHz. `VoxtralProvider::realtime_tts()` makes one with the provider's key, server and model; `with_streaming_mode(VoxtralStreamingMode::LongForm)` trades latency for quality.
 * **`GeminiRealtimeTts`** (feature `gemini`) speaks through Gemini's streaming TTS (`gemini-3.8-flash-lite-tts`), which takes one text per request. Text is cut into sentences as it arrives and each sentence is one streamed request, in order: the first starts before the flush, the flush sends the trailing fragment, a cancel drops the request in flight. Audio is PCM16 mono 24 kHz; prosody starts afresh at each sentence. `GeminiProvider::realtime_tts()` makes one with the provider's key; `with_style("casual, friendly")` sets one delivery style for every sentence.
+* **`PocketTtsProvider`** (feature `pocket-tts`) implements `StreamingTts` natively over `SentenceStreamingTts`: text is cut into sentences as it arrives, each Mimi frame is emitted as float32 mono at `PocketTtsProvider::sample_rate()` as it is produced, `StreamingTtsConfig::voice` is honoured (empty uses the default voice), and a cancel or dropped receiver stops generation within one frame and releases the model.
 * **`SentenceStreamingTts::new(provider)`** does the same for any provider that speaks one text per request with streamed audio: implement `SentenceTts` (`format()`, `speak(text, voice) -> AudioStream`). `SentenceChunker` is the sentence cutter on its own.
 * **`BatchStreamingTts::new(provider, format)`** puts any `TtsProvider` behind the trait: text waits for the flush, then is synthesized sentence by sentence; a cancel drops the in-flight `synthesize` future. `format` is what the provider returns: Voxtral REST f32 at 24 kHz, pocket-tts f32 at `PocketTtsProvider::sample_rate()`, Gemini and ElevenLabs PCM16 at 24 kHz. The encoding may differ (it is converted); the sample rate may not.
 
@@ -65,7 +66,7 @@ simply-voice ├─ StreamingTts ─── open(cfg) → (format, text in, audio
 | `elevenlabs` | `ElevenLabsProvider` | ✅ | ✅ | remote API |
 
 * **`PocketTtsProvider::with_voice_dir`** adds custom voices: each `*.safetensors` embedding or `*.wav` clip in the directory is a voice named after its file stem.
-* **`PocketTtsProvider` runs one synth at a time.** Dropping a `synthesize()` future (aborting its task) or a `stream()`'s audio receiver stops the synth within one frame and frees the model for the next.
+* **`PocketTtsProvider` runs one synth at a time.** Dropping a `synthesize()` future (aborting its task), cancelling or dropping a `StreamingTts` session, or dropping a `stream()`'s audio receiver stops the synth within one frame and frees the model for the next.
 * **`metal`** turns on Apple Silicon acceleration for the candle providers.
 * **`whisper`** needs cmake to build.
 * **No feature is on by default.**

@@ -18,6 +18,7 @@
 
 use anyhow::{Context, Result};
 use bytes::Bytes;
+use futures::StreamExt;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,8 +26,11 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use tracing::{debug, error, info};
 
-use crate::audio::{Audio, AudioChunk};
-use crate::provider::{TtsProvider, Voice};
+use crate::audio::{Audio, AudioChunk, AudioFormat};
+use crate::provider::{
+    AudioStream, SentenceStreamingTts, SentenceTts, StreamingTts, StreamingTtsConfig, TtsProvider,
+    TtsSession, Voice,
+};
 
 /// Default model variant published by kyutai.
 const DEFAULT_VARIANT: &str = pocket_tts::config::defaults::DEFAULT_VARIANT;
@@ -257,6 +261,66 @@ fn drain_chunks<T>(
     }
 }
 
+/// How many generated audio frames a streaming sentence buffers ahead of
+/// the caller. Small enough to keep backpressure tight (a slow reader
+/// doesn't run the model far ahead) and big enough not to stall a frame.
+const STREAM_FRAME_CHANNEL: usize = 16;
+
+/// Run a blocking frame producer behind an [`AudioStream`]. The blocking job
+/// starts when the stream is first polled; dropping the stream closes the
+/// channel so `cancelled()` turns true and any blocked `emit` wakes at once.
+fn spawn_frame_stream<F>(job: F) -> AudioStream
+where
+    F: FnOnce(&dyn Fn() -> bool, &mut dyn FnMut(Bytes)) -> Result<()> + Send + 'static,
+{
+    enum State<F> {
+        Start(F),
+        Running(mpsc::Receiver<Result<Bytes>>),
+    }
+
+    futures::stream::unfold(State::Start(job), |state| async move {
+        let mut rx = match state {
+            State::Start(job) => {
+                let (tx, rx) = mpsc::channel(STREAM_FRAME_CHANNEL);
+                tokio::task::spawn_blocking(move || {
+                    let cancelled = || tx.is_closed();
+                    let mut emit = |bytes: Bytes| {
+                        let _ = tx.blocking_send(Ok(bytes));
+                    };
+                    if let Err(e) = job(&cancelled, &mut emit) {
+                        let _ = tx.blocking_send(Err(e));
+                    }
+                });
+                rx
+            }
+            State::Running(rx) => rx,
+        };
+        rx.recv().await.map(|item| (item, State::Running(rx)))
+    })
+    .boxed()
+}
+
+/// Turn a caller's voice id into the spec [`resolve_voice_state`] loads:
+/// empty means `default_voice`, and a custom voice's stem in `voice_dir`
+/// becomes its file path. Anything else (stock name, path, `hf://` URL)
+/// passes through. The result is also the voice-state cache key, so a custom
+/// voice is cached under its path, not under its bare stem.
+fn resolve_voice_spec(voice: &str, default_voice: &str, voice_dir: Option<&Path>) -> String {
+    let voice = if voice.is_empty() {
+        default_voice
+    } else {
+        voice
+    };
+    if !BUNDLED_VOICES.contains(&voice) {
+        if let Some(dir) = voice_dir {
+            if let Some((_, path)) = custom_voices(dir).into_iter().find(|(s, _)| s == voice) {
+                return path.to_string_lossy().into_owned();
+            }
+        }
+    }
+    voice.to_string()
+}
+
 /// Best available device: Metal when the feature is enabled and the device
 /// initializes, CPU otherwise.
 fn best_device() -> candle::Device {
@@ -287,16 +351,38 @@ impl Inner {
         }
         Ok(())
     }
+
+    /// Generate `text` in `voice` one Mimi frame at a time into `on_frame`,
+    /// stopping before the next frame once `cancelled()` turns true. Returns
+    /// `Ok(true)` if generation ran to completion, `Ok(false)` if cancelled.
+    fn generate_frames(
+        &mut self,
+        text: &str,
+        voice: &str,
+        cancelled: impl Fn() -> bool,
+        mut on_frame: impl FnMut(Vec<f32>) -> Result<()>,
+    ) -> Result<bool> {
+        self.ensure_voice_state(voice)?;
+        // Split borrows: state from the cache, model taken separately.
+        let Inner { model, voice_states } = self;
+        let state = &voice_states[voice];
+        // Each chunk is a [B, C, T] mono f32 tensor (one Mimi frame).
+        let chunks = model.generate_stream(text, state);
+        drain_chunks(chunks, cancelled, |t| on_frame(tensor_to_f32_samples(&t)?))
+    }
 }
 
 /// Fully local TTS on Kyutai's pocket-tts model.
 ///
-/// The model lives behind one mutex: **only one `synthesize()` or `stream()`
-/// can run at a time**, and an open stream holds the lock until its text
-/// sender or its audio receiver is dropped. Dropping a `synthesize()` future
-/// (or a stream's audio receiver) stops the synth within one
-/// `generate_stream` frame and releases the lock, so the next synth starts at
-/// once.
+/// The model lives behind one mutex: **only one synth can run at a time**
+/// (and a legacy [`TtsProvider::stream`] holds the lock for its lifetime).
+/// Implements [`StreamingTts`] natively: sentences start as soon as they
+/// complete, each Mimi frame is emitted as it is produced (f32 mono at
+/// [`Self::sample_rate`]), and `StreamingTtsConfig::voice` is honoured.
+/// Dropping a `synthesize()` future, a `StreamingTts` session's cancel or
+/// dropped receiver, or a legacy `stream()`'s audio receiver stops the synth
+/// within one `generate_stream` frame and releases the lock, so the next
+/// synth starts at once.
 pub struct PocketTtsProvider {
     inner: Arc<Mutex<Inner>>,
     default_voice: String,
@@ -383,23 +469,9 @@ impl PocketTtsProvider {
         inner.ensure_voice_state(&voice)
     }
 
-    /// Turn a caller's voice id into the spec [`resolve_voice_state`] loads:
-    /// empty means the default voice, and a custom voice's stem becomes its
-    /// file path. Anything else (stock name, path, `hf://` URL) passes
-    /// through. The result is also the voice-state cache key, so a custom
-    /// voice is cached under its path, not under its bare stem.
+    /// Turn a caller's voice id into the spec [`resolve_voice_state`] loads.
     fn resolve_voice(&self, voice: &str) -> String {
-        let voice = if voice.is_empty() {
-            self.default_voice.as_str()
-        } else {
-            voice
-        };
-        if !BUNDLED_VOICES.contains(&voice) {
-            if let Some((_, path)) = self.custom_voices().into_iter().find(|(s, _)| s == voice) {
-                return path.to_string_lossy().into_owned();
-            }
-        }
-        voice.to_string()
+        resolve_voice_spec(voice, &self.default_voice, self.voice_dir.as_deref())
     }
 
     fn f32_to_pcm16_bytes(samples: &[f32]) -> Bytes {
@@ -434,17 +506,11 @@ impl TtsProvider for PocketTtsProvider {
             if cancelled() {
                 return Ok(Vec::new());
             }
-            inner.ensure_voice_state(&voice)?;
-            // Split borrows: state from the cache, model taken separately.
-            let Inner { model, voice_states } = &mut *inner;
-            let state = &voice_states[&voice];
             // `model.generate` is this same loop without the cancel check.
-            // Each chunk is a [B, C, T] mono f32 tensor (one Mimi frame), so
-            // appending their samples concatenates along T.
+            // Appending each frame's samples concatenates along T.
             let mut samples = Vec::new();
-            let chunks = model.generate_stream(&text, state);
-            let completed = drain_chunks(chunks, cancelled, |t| {
-                samples.extend(tensor_to_f32_samples(&t)?);
+            let completed = inner.generate_frames(&text, &voice, cancelled, |frame| {
+                samples.extend(frame);
                 Ok(())
             })?;
             if completed && samples.is_empty() {
@@ -472,9 +538,6 @@ impl TtsProvider for PocketTtsProvider {
                 error!("pocket-tts stream: {e:#}");
                 return;
             }
-            // Split borrows: state from the cache, model taken separately.
-            let Inner { model, voice_states } = &mut *inner;
-            let state = &voice_states[&voice];
 
             // A dropped audio receiver cancels the stream: mid-synth between
             // frames, and while idle waiting for text (so the lock is not held
@@ -493,10 +556,8 @@ impl TtsProvider for PocketTtsProvider {
                 if text.trim().is_empty() {
                     continue;
                 }
-                let chunks = model.generate_stream(&text, state);
-                let sent = drain_chunks(chunks, cancelled, |t| {
-                    // Each chunk is a [B, C, T] mono f32 tensor (one Mimi frame).
-                    let data = Self::f32_to_pcm16_bytes(&tensor_to_f32_samples(&t)?);
+                let sent = inner.generate_frames(&text, &voice, cancelled, |frame| {
+                    let data = Self::f32_to_pcm16_bytes(&frame);
                     // Fails only when the receiver is gone; the next
                     // `cancelled()` check then ends the loop.
                     let _ = audio_tx.blocking_send(AudioChunk { data });
@@ -521,6 +582,58 @@ impl TtsProvider for PocketTtsProvider {
             .chain(custom)
             .map(|name| Voice::new(name.clone(), name))
             .collect())
+    }
+}
+
+/// Per-sentence streaming speaker behind [`SentenceStreamingTts`]. Each
+/// sentence locks the model only while it generates, emitting one f32 audio
+/// chunk per Mimi frame as it is produced; dropping the stream cancels the
+/// sentence within one frame and releases the lock.
+struct PocketSpeaker {
+    inner: Arc<Mutex<Inner>>,
+    sample_rate: u32,
+}
+
+impl SentenceTts for PocketSpeaker {
+    fn format(&self) -> AudioFormat {
+        AudioFormat::f32(self.sample_rate)
+    }
+
+    fn speak(&self, text: String, voice: String) -> AudioStream {
+        let inner = Arc::clone(&self.inner);
+        spawn_frame_stream(move |cancelled, emit| {
+            let mut inner = inner.lock().expect("pocket-tts mutex poisoned");
+            // Dropped while queued behind another synth: don't start.
+            if cancelled() {
+                return Ok(());
+            }
+            let mut emitted = false;
+            let completed = inner.generate_frames(&text, &voice, cancelled, |frame| {
+                if !frame.is_empty() {
+                    emitted = true;
+                    emit(PocketTtsProvider::f32_bytes(&frame));
+                }
+                Ok(())
+            })?;
+            if completed && !emitted {
+                anyhow::bail!("pocket-tts: no audio generated");
+            }
+            Ok(())
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl StreamingTts for PocketTtsProvider {
+    async fn open(&self, cfg: StreamingTtsConfig) -> Result<TtsSession> {
+        let voice = self.resolve_voice(&cfg.voice);
+        let speaker = Arc::new(PocketSpeaker {
+            inner: Arc::clone(&self.inner),
+            sample_rate: self.sample_rate,
+        });
+        SentenceStreamingTts::new(speaker)
+            .open(StreamingTtsConfig::new(voice))
+            .await
     }
 }
 
@@ -631,5 +744,307 @@ mod tests {
     #[test]
     fn missing_voice_dir_is_empty() {
         assert!(custom_voices(Path::new("/nonexistent/pocket-tts-voices")).is_empty());
+    }
+
+    #[test]
+    fn resolve_voice_spec_honours_chosen_voice_default_and_custom_dir() {
+        let dir = std::env::temp_dir().join(format!(
+            "pocket-tts-resolve-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("chris.safetensors"), b"").unwrap();
+        std::fs::write(dir.join("alba.wav"), b"").unwrap();
+
+        assert_eq!(resolve_voice_spec("", "alba", Some(&dir)), "alba");
+        assert_eq!(resolve_voice_spec("cosette", "alba", Some(&dir)), "cosette");
+        // Stock names are never shadowed by a file in voice_dir.
+        assert_eq!(resolve_voice_spec("alba", "cosette", Some(&dir)), "alba");
+        assert_eq!(
+            resolve_voice_spec("chris", "alba", Some(&dir)),
+            dir.join("chris.safetensors").to_string_lossy()
+        );
+        assert_eq!(
+            resolve_voice_spec("/tmp/other.wav", "alba", Some(&dir)),
+            "/tmp/other.wav"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fake [`SentenceTts`] using the same `spawn_frame_stream` + `drain_chunks`
+    /// + model mutex path as [`PocketSpeaker`], without loading weights.
+    struct FakePocketSpeaker {
+        model: Arc<Mutex<()>>,
+        pulled: Arc<std::sync::atomic::AtomicUsize>,
+        said: Arc<Mutex<Vec<(String, String)>>>,
+        /// Optional gate held after frame 0 of a sentence: proves frame 0 is
+        /// delivered before the sentence finishes generating.
+        after_first_frame: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+    }
+
+    impl FakePocketSpeaker {
+        fn new() -> Self {
+            Self {
+                model: Arc::new(Mutex::new(())),
+                pulled: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                said: Arc::new(Mutex::new(Vec::new())),
+                after_first_frame: Arc::new(Mutex::new(None)),
+            }
+        }
+    }
+
+    impl SentenceTts for FakePocketSpeaker {
+        fn format(&self) -> AudioFormat {
+            AudioFormat::f32(24_000)
+        }
+
+        fn speak(&self, text: String, voice: String) -> AudioStream {
+            let model = Arc::clone(&self.model);
+            let pulled = Arc::clone(&self.pulled);
+            let said = Arc::clone(&self.said);
+            let gate = self.after_first_frame.lock().unwrap().take();
+
+            spawn_frame_stream(move |cancelled, emit| {
+                let _guard = model.lock().unwrap();
+                if cancelled() {
+                    return Ok(());
+                }
+                said.lock().unwrap().push((text.clone(), voice));
+                if text.contains("fail") {
+                    anyhow::bail!("pocket-tts: fake error");
+                }
+                let endless = text.contains("endless");
+                let count = if endless { usize::MAX } else { 4 };
+                let chunks = (0..count).map(move |i| {
+                    if i == 1 {
+                        if let Some(ref rx) = gate {
+                            let _ = rx.recv();
+                        }
+                    }
+                    pulled.fetch_add(1, Ordering::SeqCst);
+                    if endless {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                    Ok(vec![i as f32])
+                });
+                drain_chunks(chunks, cancelled, |frame| {
+                    emit(PocketTtsProvider::f32_bytes(&frame));
+                    Ok(())
+                })?;
+                Ok(())
+            })
+        }
+    }
+
+    async fn next_event(rx: &mut mpsc::Receiver<crate::provider::TtsEvent>) -> crate::provider::TtsEvent {
+        tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+            .await
+            .expect("streaming TTS event in time")
+            .expect("streaming TTS session still open")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn streaming_tts_emits_frames_before_sentence_finishes_and_honours_voice() {
+        use crate::provider::{TtsEvent, TtsInput};
+
+        let speaker = Arc::new(FakePocketSpeaker::new());
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+        *speaker.after_first_frame.lock().unwrap() = Some(gate_rx);
+
+        let voice = resolve_voice_spec("cosette", "alba", None);
+        let (format, tx, mut rx) = SentenceStreamingTts::new(Arc::clone(&speaker))
+            .open(StreamingTtsConfig::new(voice))
+            .await
+            .unwrap();
+        assert_eq!(
+            (format.encoding, format.sample_rate, format.channels),
+            (crate::audio::AudioEncoding::F32, 24_000, 1)
+        );
+
+        // Send a complete sentence without Flush: eager sentence start + frame-by-frame.
+        tx.send(TtsInput::Text("This sentence is long enough to start. ".into()))
+            .await
+            .unwrap();
+
+        // Frame 0 must arrive while frame 1 is still blocked on the gate.
+        let TtsEvent::Audio(first) = next_event(&mut rx).await else {
+            panic!("expected first audio frame before gate release");
+        };
+        assert_eq!(first.data.as_ref(), 0.0f32.to_le_bytes());
+
+        // Release the remaining frames and finish the utterance.
+        gate_tx.send(()).unwrap();
+        tx.send(TtsInput::Flush).await.unwrap();
+        for expected in 1..4 {
+            let TtsEvent::Audio(chunk) = next_event(&mut rx).await else {
+                panic!("expected audio frame {expected}");
+            };
+            assert_eq!(chunk.data.as_ref(), (expected as f32).to_le_bytes());
+        }
+        assert!(matches!(next_event(&mut rx).await, TtsEvent::UtteranceDone));
+        assert_eq!(
+            speaker.said.lock().unwrap().as_slice(),
+            [("This sentence is long enough to start.".to_string(), "cosette".to_string())]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn streaming_tts_cancel_stops_synth_within_one_frame_and_frees_model() {
+        use crate::provider::{TtsEvent, TtsInput};
+
+        let speaker = Arc::new(FakePocketSpeaker::new());
+        let (_, tx, mut rx) = SentenceStreamingTts::new(Arc::clone(&speaker))
+            .open(StreamingTtsConfig::new("javert"))
+            .await
+            .unwrap();
+
+        tx.send(TtsInput::Text("This endless utterance runs forever.".into()))
+            .await
+            .unwrap();
+        tx.send(TtsInput::Flush).await.unwrap();
+
+        // Wait for two frames to arrive so generation is mid-stream.
+        assert!(matches!(next_event(&mut rx).await, TtsEvent::Audio(_)));
+        assert!(matches!(next_event(&mut rx).await, TtsEvent::Audio(_)));
+
+        tx.send(TtsInput::Cancel).await.unwrap();
+        loop {
+            match next_event(&mut rx).await {
+                TtsEvent::Cancelled => break,
+                TtsEvent::Audio(_) => {}
+                other => panic!("unexpected event before Cancelled: {other:?}"),
+            }
+        }
+        let at_cancel = speaker.pulled.load(Ordering::SeqCst);
+
+        // Next utterance acquires the model mutex promptly.
+        tx.send(TtsInput::Text("Short follow-up.".into())).await.unwrap();
+        tx.send(TtsInput::Flush).await.unwrap();
+        let mut frames = 0;
+        loop {
+            match next_event(&mut rx).await {
+                TtsEvent::Audio(_) => frames += 1,
+                TtsEvent::UtteranceDone => break,
+                other => panic!("unexpected event after cancel: {other:?}"),
+            }
+        }
+        assert_eq!(frames, 4);
+        let total = speaker.pulled.load(Ordering::SeqCst);
+        // At most 1 extra frame from the cancelled synth + 4 frames from the follow-up.
+        assert!(
+            total <= at_cancel + 1 + 4,
+            "cancelled synth pulled too many frames: total={total}, at_cancel={at_cancel}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn streaming_tts_dropped_receiver_stops_synth_and_frees_model() {
+        use crate::provider::{TtsEvent, TtsInput};
+
+        let speaker = Arc::new(FakePocketSpeaker::new());
+        let (_format, tx, mut rx) = SentenceStreamingTts::new(Arc::clone(&speaker))
+            .open(StreamingTtsConfig::new("fantine"))
+            .await
+            .unwrap();
+
+        tx.send(TtsInput::Text("This endless utterance runs forever.".into()))
+            .await
+            .unwrap();
+        tx.send(TtsInput::Flush).await.unwrap();
+        assert!(matches!(next_event(&mut rx).await, TtsEvent::Audio(_)));
+
+        // Drop the event receiver while keeping the input sender alive.
+        drop(rx);
+        let at_drop = speaker.pulled.load(Ordering::SeqCst);
+
+        // Another caller must acquire the model mutex promptly.
+        let model = Arc::clone(&speaker.model);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::task::spawn_blocking(move || {
+                let _guard = model.lock().unwrap();
+            }),
+        )
+        .await
+        .expect("model mutex was not released after receiver drop")
+        .unwrap();
+
+        // Keep `tx` alive until after the mutex check so it was `drop(rx)`
+        // that stopped the synth.
+        drop(tx);
+        let after = speaker.pulled.load(Ordering::SeqCst);
+        // Up to STREAM_FRAME_CHANNEL frames may already be buffered + 1 in flight,
+        // so check it stopped promptly rather than running indefinitely.
+        assert!(
+            after <= at_drop + STREAM_FRAME_CHANNEL + 2,
+            "pulled {after} frames after drop (at_drop={at_drop})"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn streaming_tts_error_fails_only_that_utterance_and_session_continues() {
+        use crate::provider::{TtsEvent, TtsInput};
+
+        let speaker = Arc::new(FakePocketSpeaker::new());
+        let (_, tx, mut rx) = SentenceStreamingTts::new(Arc::clone(&speaker))
+            .open(StreamingTtsConfig::new("marius"))
+            .await
+            .unwrap();
+
+        tx.send(TtsInput::Text("Please fail this utterance.".into())).await.unwrap();
+        tx.send(TtsInput::Flush).await.unwrap();
+        let TtsEvent::Error(e) = next_event(&mut rx).await else {
+            panic!("expected Error for failed utterance");
+        };
+        assert!(e.contains("fake error"), "{e}");
+
+        tx.send(TtsInput::Text("Second utterance works.".into())).await.unwrap();
+        tx.send(TtsInput::Flush).await.unwrap();
+        let mut frames = 0;
+        loop {
+            match next_event(&mut rx).await {
+                TtsEvent::Audio(_) => frames += 1,
+                TtsEvent::UtteranceDone => break,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert_eq!(frames, 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "loads real pocket-tts model weights (~200 MB from HF cache)"]
+    async fn real_model_streams_frames_with_chosen_voice() {
+        use crate::provider::{TtsEvent, TtsInput};
+
+        let provider = PocketTtsProvider::new("alba").unwrap();
+        let (format, tx, mut rx) = provider
+            .open(StreamingTtsConfig::new("cosette"))
+            .await
+            .unwrap();
+        assert_eq!(
+            (format.encoding, format.sample_rate, format.channels),
+            (crate::audio::AudioEncoding::F32, provider.sample_rate(), 1)
+        );
+
+        tx.send(TtsInput::Text("Hello from streaming pocket TTS.".into()))
+            .await
+            .unwrap();
+        tx.send(TtsInput::Flush).await.unwrap();
+
+        let mut frames = 0usize;
+        let mut bytes = 0usize;
+        loop {
+            match rx.recv().await.expect("session open") {
+                TtsEvent::Audio(chunk) => {
+                    frames += 1;
+                    bytes += chunk.data.len();
+                }
+                TtsEvent::UtteranceDone => break,
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+        assert!(frames > 1, "expected multiple streamed frames, got {frames}");
+        assert!(bytes > 0);
     }
 }
