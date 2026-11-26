@@ -6,6 +6,17 @@ it is folded in here on landing.
 
 ## Unreleased
 
+#### Pocket TTS streams audio frame by frame behind StreamingTts · 2026-11-24 08:22 · pqvmvprm
+
+- `PocketTtsProvider` now implements `StreamingTts` natively (over `SentenceStreamingTts`): sentences start as soon as they complete, each Mimi frame is emitted as float32 mono at `PocketTtsProvider::sample_rate()` as it is produced instead of waiting for the whole sentence to finish, and `StreamingTtsConfig::voice` is honoured (stock voices, custom voices from `with_voice_dir`, paths, or the default when empty).
+- Cancelling a session or dropping its event receiver stops generation within one frame and frees the model mutex for the next utterance. The existing `TtsProvider` methods are unchanged.
+
+#### Full Voxtral voice list with language and gender, and a fixed English default · 2026-11-24 08:21 · qmpllunp
+
+- `Voice` now carries optional `language` (BCP 47 tag) and `gender` fields (with `#[serde(default)]` and `Voice::new(id, name)`).
+- `VoxtralProvider::voices()` now reads every page of Mistral's cursor-paginated `/v2/audio/voices` endpoint (falling back to offset-paginated `/v1/audio/voices` for older or local servers) and populates each voice's `language` and `gender` instead of stopping at the first 10 voices.
+- Voxtral TTS (`synthesize`, REST `stream`, and `VoxtralRealtimeTts::open`) now defaults to Mistral's documented US English voice (`voice_478`, Sheila) whenever no voice is given, instead of picking a random voice or the first voice on the list.
+
 #### Multi-channel audio routing in `sv` and `voice-say` · 2026-11-25 21:14 · vlulozlo
 
 - `sv` now accepts `--output-channels` and `--input-channels` (1-based specs: `3`, `3,4`, `3-4`, `1,3-4`, or `all`) and the matching `[audio]` config keys `output_channels` and `input_channels` (array of 1-based integers or spec string).
