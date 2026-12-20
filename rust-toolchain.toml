@@ -1,0 +1,4 @@
+# One compiler and clippy across the simply.audio repos, so gates agree on lints.
+[toolchain]
+channel = "1.95.0"
+components = ["clippy", "rustfmt"]
