@@ -564,6 +564,8 @@ mod tests {
     }
 
     async fn serve(tcp: tokio::net::TcpStream, i: usize, mode: Mode, log: Arc<Mutex<Vec<(usize, Value)>>>) {
+        // The Err type is tungstenite's handshake ErrorResponse, fixed by its Callback trait.
+        #[allow(clippy::result_large_err)]
         let mut ws = tokio_tungstenite::accept_hdr_async(tcp, |req: &tokio_tungstenite::tungstenite::handshake::server::Request, resp| {
             assert!(req.uri().path().ends_with("/v1/audio/speech/realtime"));
             assert!(req.uri().query().unwrap().contains("model="));
