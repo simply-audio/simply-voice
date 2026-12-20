@@ -6,6 +6,8 @@ it is folded in here on landing.
 
 ## Unreleased
 
+## 0.4.0 · 2026-12-21
+
 #### Builds on Rust 1.95 · 2026-12-21 07:08 · pkutvwtv
 
 The repo now pins Rust 1.95.0 with clippy and rustfmt in `rust-toolchain.toml`, the same compiler as the other simply.audio repos. Nothing changes for you; this is what keeps a gate from passing on one machine and failing on another over lints.
