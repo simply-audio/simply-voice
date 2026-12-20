@@ -6,6 +6,10 @@ it is folded in here on landing.
 
 ## Unreleased
 
+#### Builds on Rust 1.95 · 2026-12-21 07:08 · pkutvwtv
+
+The repo now pins Rust 1.95.0 with clippy and rustfmt in `rust-toolchain.toml`, the same compiler as the other simply.audio repos. Nothing changes for you; this is what keeps a gate from passing on one machine and failing on another over lints.
+
 #### Pocket TTS streams audio frame by frame behind StreamingTts · 2026-11-24 08:22 · pqvmvprm
 
 - `PocketTtsProvider` now implements `StreamingTts` natively (over `SentenceStreamingTts`): sentences start as soon as they complete, each Mimi frame is emitted as float32 mono at `PocketTtsProvider::sample_rate()` as it is produced instead of waiting for the whole sentence to finish, and `StreamingTtsConfig::voice` is honoured (stock voices, custom voices from `with_voice_dir`, paths, or the default when empty).
