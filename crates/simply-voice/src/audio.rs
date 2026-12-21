@@ -1,5 +1,31 @@
+//! Audio data and formats, and the pieces every pipeline shares: fixed
+//! PCM16 [`Frame`]s and the [`Framer`] that cuts them, the [`Resampler`],
+//! level and byte conversions, and the [`Busy`] signal.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
+
+mod frame;
+mod resample;
+
+pub use frame::{pcm16_bytes, pcm16_samples, rms, samples_in, Frame, Framer, FRAME};
+pub use resample::Resampler;
+
+/// Something that is busy for a while: speaking, or acting for the user.
+/// A pipeline that must not hear its own output (an echo gate) stays shut
+/// while any of its busy sources holds.
+pub trait Busy: Send + Sync {
+    fn is_busy(&self) -> bool;
+}
+
+/// A flag a host sets and clears by hand.
+impl Busy for AtomicBool {
+    fn is_busy(&self) -> bool {
+        self.load(Ordering::SeqCst)
+    }
+}
 
 /// Standard audio format used across the voice pipeline.
 pub const SAMPLE_RATE: u32 = 16_000;

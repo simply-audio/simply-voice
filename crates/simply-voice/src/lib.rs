@@ -3,8 +3,11 @@ pub mod provider;
 pub mod providers;
 pub mod session;
 pub mod vad;
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 pub use audio::{Audio, AudioChunk, AudioEncoding, AudioFormat};
+pub use audio::{Busy, Frame, Framer, Resampler};
 pub use provider::{
     SttProvider, TtsProvider, RealtimeProvider,
     Transcription, Voice,
@@ -16,6 +19,7 @@ pub use provider::{
 };
 pub use session::{VoiceEvent, VoiceInput, VoiceState};
 pub use vad::{VoiceActivityDetector, VadEvent};
+pub use vad::{default_detector, DetectorConfig, DetectorKind, SpeechDetector};
 
 #[cfg(feature = "whisper")]
 pub use providers::WhisperProvider;

@@ -1,7 +1,10 @@
-//! Voice activity detection — energy-based state machine.
+//! Voice activity detection: when is someone speaking.
 //!
-//! Determines when the user is speaking by tracking audio energy levels.
-//! Emits state transitions that drive the voice pipeline and client UI.
+//! [`SpeechDetector`] is the seam: PCM16 frames in, [`VadEvent`]s out, on
+//! a clock the caller passes, so a pipeline is tested on explicit
+//! [`Instant`]s. [`VoiceActivityDetector`], an energy-based state machine,
+//! is one implementation; [`default_detector`] picks the one every
+//! pipeline uses unless its [`DetectorConfig`] pins another.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -69,6 +72,13 @@ impl VoiceActivityDetector {
         self
     }
 
+    /// Audio kept from before speech starts, so a soft onset (an "h" or
+    /// "s" below the threshold) is part of the utterance; 300 ms by default.
+    pub fn with_pre_roll(mut self, pre_roll: Duration) -> Self {
+        self.pre_roll_ms = pre_roll.as_millis() as u64;
+        self
+    }
+
     /// Process a chunk of PCM16 samples. Returns a VAD event if a state transition occurred.
     pub fn process(&mut self, samples: &[i16]) -> Option<VadEvent> {
         self.process_at(samples, Instant::now())
@@ -80,10 +90,11 @@ impl VoiceActivityDetector {
     /// (they are not added to the utterance). Returns
     /// [`VadEvent::SpeechEnd`] when that happens.
     pub fn process_silence(&mut self) -> Option<VadEvent> {
-        self.silence_at(Instant::now())
+        self.process_silence_at(Instant::now())
     }
 
-    fn silence_at(&mut self, now: Instant) -> Option<VadEvent> {
+    /// [`Self::process_silence`] at `now`.
+    pub fn process_silence_at(&mut self, now: Instant) -> Option<VadEvent> {
         let quiet_for = now.duration_since(self.last_speech).as_millis();
         match self.state {
             State::Silence => None,
@@ -118,7 +129,9 @@ impl VoiceActivityDetector {
         VadEvent::SpeechEnd(audio)
     }
 
-    fn process_at(&mut self, samples: &[i16], now: Instant) -> Option<VadEvent> {
+    /// [`Self::process`] for a chunk that arrived at `now`. Times must not
+    /// go backwards.
+    pub fn process_at(&mut self, samples: &[i16], now: Instant) -> Option<VadEvent> {
         let energy = Self::energy(samples);
         let is_speech = energy > self.energy_threshold;
         let elapsed = now.duration_since(self.state_start);
@@ -218,6 +231,83 @@ impl VoiceActivityDetector {
         self.state = new_state;
         self.state_start = timestamp;
     }
+
+    /// Back to silence: speech in progress and the pre-roll are dropped,
+    /// the settings kept.
+    pub fn reset(&mut self) {
+        self.state = State::Silence;
+        self.accumulated.clear();
+        self.pre_roll.clear();
+    }
+}
+
+/// Hears when someone speaks in a stream of PCM16 frames.
+///
+/// A detector answers each frame with at most one [`VadEvent`]: a
+/// [`VadEvent::SpeechStart`] once speech is sure, a [`VadEvent::SpeechChunk`]
+/// for each frame while it goes on, and one [`VadEvent::SpeechEnd`] with the
+/// whole utterance (any pre-roll included) once the speaker has been quiet
+/// long enough. Times are the caller's and must not go backwards.
+pub trait SpeechDetector: Send {
+    /// A frame that arrived at `now`.
+    fn frame(&mut self, samples: &[i16], now: Instant) -> Option<VadEvent>;
+    /// No audio came for a while: count the time up to `now` as silence.
+    /// Speech that has been quiet long enough ends here.
+    fn silence(&mut self, now: Instant) -> Option<VadEvent>;
+    /// Forget speech in progress; the next frame starts afresh.
+    fn reset(&mut self);
+}
+
+impl SpeechDetector for VoiceActivityDetector {
+    fn frame(&mut self, samples: &[i16], now: Instant) -> Option<VadEvent> {
+        self.process_at(samples, now)
+    }
+
+    fn silence(&mut self, now: Instant) -> Option<VadEvent> {
+        self.process_silence_at(now)
+    }
+
+    fn reset(&mut self) {
+        VoiceActivityDetector::reset(self)
+    }
+}
+
+/// The speech detectors this crate has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DetectorKind {
+    /// [`VoiceActivityDetector`]: frame energy against a fixed threshold.
+    Energy,
+}
+
+/// How a pipeline's speech detector is built: the timing each host has
+/// measured for its audio, and optionally which detector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetectorConfig {
+    /// Quiet this long ends speech.
+    pub end_silence: Duration,
+    /// Audio kept from before speech starts.
+    pub pre_roll: Duration,
+    /// `None`: whichever [`default_detector`] picks. `Some` pins one, to
+    /// keep an older detector or compare two.
+    pub kind: Option<DetectorKind>,
+}
+
+impl Default for DetectorConfig {
+    /// [`VoiceActivityDetector`]'s own defaults: 500 ms of end silence and
+    /// 300 ms of pre-roll, and the default detector.
+    fn default() -> Self {
+        Self { end_silence: Duration::from_millis(500), pre_roll: Duration::from_millis(300), kind: None }
+    }
+}
+
+/// The detector `cfg` asks for; with no `kind`, the crate's default.
+pub fn default_detector(cfg: &DetectorConfig) -> Box<dyn SpeechDetector> {
+    match cfg.kind.unwrap_or(DetectorKind::Energy) {
+        DetectorKind::Energy => Box::new(
+            VoiceActivityDetector::new().with_end_silence(cfg.end_silence).with_pre_roll(cfg.pre_roll),
+        ),
+    }
 }
 
 impl Default for VoiceActivityDetector {
@@ -255,13 +345,13 @@ mod tests {
         let t0 = Instant::now();
         let mut vad = VoiceActivityDetector::new().with_end_silence(Duration::from_millis(300));
         let last = speak(&mut vad, t0) - Duration::from_millis(20);
-        assert!(vad.silence_at(last + Duration::from_millis(100)).is_none());
-        assert!(vad.silence_at(last + Duration::from_millis(250)).is_none());
-        let Some(VadEvent::SpeechEnd(audio)) = vad.silence_at(last + Duration::from_millis(300)) else {
+        assert!(vad.process_silence_at(last + Duration::from_millis(100)).is_none());
+        assert!(vad.process_silence_at(last + Duration::from_millis(250)).is_none());
+        let Some(VadEvent::SpeechEnd(audio)) = vad.process_silence_at(last + Duration::from_millis(300)) else {
             panic!("speech ended");
         };
         assert_eq!(audio.len(), 15 * 320, "no samples added for the gap");
-        assert!(vad.silence_at(last + Duration::from_secs(2)).is_none(), "ends once");
+        assert!(vad.process_silence_at(last + Duration::from_secs(2)).is_none(), "ends once");
     }
 
     #[test]
@@ -273,8 +363,8 @@ mod tests {
         for i in 0..10 {
             assert!(!ended(vad.process_at(&QUIET, after + Duration::from_millis(20 * i))));
         }
-        assert!(vad.silence_at(after + Duration::from_millis(400)).is_none());
-        assert!(matches!(vad.silence_at(after + Duration::from_millis(500)), Some(VadEvent::SpeechEnd(_))));
+        assert!(vad.process_silence_at(after + Duration::from_millis(400)).is_none());
+        assert!(matches!(vad.process_silence_at(after + Duration::from_millis(500)), Some(VadEvent::SpeechEnd(_))));
     }
 
     #[test]
@@ -285,5 +375,89 @@ mod tests {
         assert!(!ended(vad.process_at(&QUIET, after)));
         assert!(!ended(vad.process_at(&QUIET, after + Duration::from_millis(480))));
         assert!(matches!(vad.process_at(&QUIET, after + Duration::from_millis(500)), Some(VadEvent::SpeechEnd(_))));
+    }
+
+    /// Speech starts once it has gone on for 200 ms past its onset, and the
+    /// first loud frame starts the onset: all on the caller's clock.
+    #[test]
+    fn speech_starts_200_ms_after_its_onset_on_the_callers_clock() {
+        let t0 = Instant::now();
+        let mut vad = VoiceActivityDetector::new();
+        for i in 0..10 {
+            assert!(vad.process_at(&LOUD, t0 + Duration::from_millis(20 * i)).is_none(), "frame {i}");
+        }
+        assert!(matches!(vad.process_at(&LOUD, t0 + Duration::from_millis(200)), Some(VadEvent::SpeechStart)));
+        assert!(matches!(vad.process_at(&LOUD, t0 + Duration::from_millis(220)), Some(VadEvent::SpeechChunk(c)) if c.len() == 320));
+    }
+
+    /// A blip shorter than the onset is dropped after 150 ms of quiet, and
+    /// starts nothing.
+    #[test]
+    fn a_blip_starts_nothing() {
+        let t0 = Instant::now();
+        let mut vad = VoiceActivityDetector::new();
+        assert!(vad.process_at(&LOUD, t0).is_none());
+        for i in 1..=20 {
+            let ev = vad.process_at(&QUIET, t0 + Duration::from_millis(20 * i));
+            assert!(ev.is_none(), "frame {i}: {ev:?}");
+        }
+        assert!(vad.process_silence_at(t0 + Duration::from_secs(5)).is_none());
+    }
+
+    /// The utterance carries the pre-roll from before the onset: quiet
+    /// frames within the pre-roll are kept, older ones are not.
+    #[test]
+    fn the_utterance_carries_the_configured_pre_roll() {
+        let t0 = Instant::now();
+        let mut vad = VoiceActivityDetector::new()
+            .with_pre_roll(Duration::from_millis(100))
+            .with_end_silence(Duration::from_millis(200));
+        // 1 s of quiet, then 300 ms loud, then quiet until it ends.
+        for i in 0..50 {
+            vad.process_at(&QUIET, t0 + Duration::from_millis(20 * i));
+        }
+        let speech = speak(&mut vad, t0 + Duration::from_secs(1));
+        let mut audio = None;
+        for i in 0..20 {
+            if let Some(VadEvent::SpeechEnd(a)) = vad.process_at(&QUIET, speech + Duration::from_millis(20 * i)) {
+                audio = Some(a);
+                break;
+            }
+        }
+        let audio = audio.expect("speech ended");
+        let quiet_lead = audio.iter().take_while(|&&s| s == 0).count();
+        // Frames 100 ms or less before the onset: 80, 60, 40, 20 ms and 100 ms.
+        assert_eq!(quiet_lead, 5 * 320);
+    }
+
+    #[test]
+    fn reset_drops_speech_in_progress() {
+        let t0 = Instant::now();
+        let mut vad = VoiceActivityDetector::new();
+        let after = speak(&mut vad, t0);
+        vad.reset();
+        assert!(vad.process_silence_at(after + Duration::from_secs(2)).is_none(), "nothing left to end");
+        // A fresh onset needs its full 200 ms again.
+        assert!(vad.process_at(&LOUD, after + Duration::from_secs(3)).is_none());
+    }
+
+    /// The trait drives the energy detector, and the config's timing
+    /// reaches it.
+    #[test]
+    fn the_default_detector_takes_the_configs_timing() {
+        let cfg = DetectorConfig { end_silence: Duration::from_millis(300), ..DetectorConfig::default() };
+        let mut det = default_detector(&cfg);
+        let t0 = Instant::now();
+        let mut started = false;
+        for i in 0..15 {
+            started |= matches!(det.frame(&LOUD, t0 + Duration::from_millis(20 * i)), Some(VadEvent::SpeechStart));
+        }
+        assert!(started);
+        let last = t0 + Duration::from_millis(280);
+        assert!(det.silence(last + Duration::from_millis(299)).is_none());
+        assert!(matches!(det.silence(last + Duration::from_millis(300)), Some(VadEvent::SpeechEnd(_))));
+        det.reset();
+        assert_eq!(DetectorConfig::default().end_silence, Duration::from_millis(500));
+        assert_eq!(cfg.kind, None);
     }
 }

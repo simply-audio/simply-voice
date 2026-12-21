@@ -8,6 +8,9 @@ repository = "https://github.com/simply-audio/simply-voice"
 
 [features]
 default = []
+# Test fakes for code built on this crate: synthetic PCM, a scripted STT,
+# a fake TTS and a scripted speech detector (`simply_voice::testing`).
+testing = []
 whisper = ["dep:whisper-rs"]
 voxtral = ["dep:reqwest", "dep:base64", "dep:serde_json", "dep:tokio-tungstenite", "dep:futures-util"]
 gemini = ["dep:reqwest", "dep:base64", "dep:serde_json", "dep:tokio-tungstenite", "dep:futures-util"]
