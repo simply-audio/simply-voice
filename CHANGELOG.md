@@ -6,6 +6,12 @@ it is folded in here on landing.
 
 ## Unreleased
 
+#### Speech starts sooner, reports its first audio, and lines can be queued · 2026-12-21 11:49 · ovpotlqr
+
+- A sentence that has ended goes to the voice at once. "Hi Chris, good to hear you! " no longer waits for the model's next words, so a model that pauses after its first sentence is heard without the pause. The words spoken are unchanged, however the text arrives.
+- `SpeakHandle::on_first_audio` tells a host when the speech it watches first has audio and when that audio starts playing (`FirstAudio::Synthesized` and `FirstAudio::Playable`), so a voice agent can time each turn's speech. `Feed` reports it playable when its track reads it. A sink can do the same through the new defaulted `AudioSink::play_marked`.
+- `SpeakHandle::queue(text)` queues a whole line after what is already queued and returns at once, without waiting for it to be heard.
+
 #### A model's reply, spoken as it streams, and silenced at once · 2026-12-21 11:14 · kznzuzzv
 
 simply-voice can now speak a reply itself. Hand `Speak` the reply's text as it streams in. It cleans the text for speech, cuts it into sentences and speaks each one through a single text-to-speech session that stays open. The first sentence plays while the next is still being made. You bring the output: implement `AudioSink` over your speaker or call track, or use `Feed` if your output pulls audio a tick at a time, as a voice call's mixer does. The audio is resampled to whatever rate your output wants.
