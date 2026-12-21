@@ -49,8 +49,9 @@ enum Script {
 ///
 /// - [`ScriptedStt::words`] ends turns itself, like Kyutai: a word comes out
 ///   `delay` steps after it was heard (the ASR delay), the first one opening
-///   a turn with `SpeechStarted`; `eot` quiet steps in a row end the turn
-///   with `TurnEnded { Silence }`. `EndOfTurn` is recorded and ignored.
+///   a turn with `SpeechStarted`; once `eot` quiet steps in a row have
+///   passed and no word is still due, the turn ends with
+///   `TurnEnded { Silence }`. `EndOfTurn` is recorded and ignored.
 ///   Closing the input sends every word still due and ends an open turn
 ///   with `TurnEnded { Closed }`. [`ScriptedStt::eager`] adds Voxtral's
 ///   `EagerEnd` (the first quiet step after a word) and `Resumed` (a word
@@ -255,7 +256,9 @@ impl Run {
                     eager_sent = true;
                     self.send(SttEvent::EagerEnd).await;
                 }
-                if in_turn && quiet_steps == eot {
+                // A word that came out late, after `eot` quiet steps had
+                // already passed, ends its turn on the step it comes out.
+                if in_turn && quiet_steps >= eot && due.is_empty() {
                     in_turn = false;
                     eager_sent = false;
                     self.send(SttEvent::TurnEnded { reason: TurnEnd::Silence }).await;
@@ -330,6 +333,33 @@ mod tests {
         assert_eq!(stt.got().last(), Some(&SttGot::Closed));
         assert_eq!(stt.got()[6], SttGot::EndOfTurn);
         assert_eq!(stt.audio().len(), 6 * 320);
+    }
+
+    #[tokio::test]
+    async fn a_word_due_after_the_end_of_turn_point_still_ends_its_turn() {
+        // Heard on steps 1 and 2, out on 6 and 7; by then the quiet count
+        // has passed `eot`, so the turn ends on the step the last word is out.
+        let stt = ScriptedStt::words(5, 2);
+        let (tx, mut rx) = stt.open(StreamingSttConfig::new(RATE)).await.unwrap();
+        feed(&tx, [loud(RATE), loud(RATE)]).await;
+        feed(&tx, (0..6).map(|_| quiet(RATE))).await;
+        let mut events = Vec::new();
+        for _ in 0..4 {
+            let ev = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv()).await;
+            events.push(ev.expect("the turn never ended").unwrap());
+        }
+        assert_eq!(
+            events,
+            [SttEvent::SpeechStarted, fin("w1"), fin(" w2"), SttEvent::TurnEnded { reason: TurnEnd::Silence }],
+            "ended by silence while the input is still open"
+        );
+        feed(&tx, [loud(RATE), quiet(RATE), quiet(RATE), quiet(RATE)]).await;
+        drop(tx);
+        assert_eq!(
+            drain(rx).await,
+            [SttEvent::SpeechStarted, fin("w3"), SttEvent::TurnEnded { reason: TurnEnd::Closed }],
+            "the next turn opens and, its word not yet out, closes with the input"
+        );
     }
 
     #[tokio::test]
