@@ -2,6 +2,7 @@ pub mod audio;
 pub mod provider;
 pub mod providers;
 pub mod session;
+pub mod speak;
 pub mod vad;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -18,6 +19,7 @@ pub use provider::{
     BatchStreamingStt,
 };
 pub use session::{VoiceEvent, VoiceInput, VoiceState};
+pub use speak::{SpokenStream, SpokenText};
 pub use vad::{VoiceActivityDetector, VadEvent};
 pub use vad::{default_detector, DetectorConfig, DetectorKind, SpeechDetector};
 
