@@ -6,6 +6,28 @@ it is folded in here on landing.
 
 ## Unreleased
 
+#### A model's reply, spoken as it streams, and silenced at once · 2026-12-21 11:14 · kznzuzzv
+
+simply-voice can now speak a reply itself. Hand `Speak` the reply's text as it streams in. It cleans the text for speech, cuts it into sentences and speaks each one through a single text-to-speech session that stays open. The first sentence plays while the next is still being made. You bring the output: implement `AudioSink` over your speaker or call track, or use `Feed` if your output pulls audio a tick at a time, as a voice call's mixer does. The audio is resampled to whatever rate your output wants.
+
+- `stop()` silences speech at once and never blocks. Nothing of what was stopped plays afterwards, including audio the provider had already sent.
+- If one sentence fails, it is reported and the rest still play. If the session drops, it reopens at the next sentence.
+- You can switch the voice or provider mid-session. The new voice takes over at the next pause, so nothing is cut off.
+- `say()` speaks a whole text and resolves once it has been heard or stopped.
+- `speaking()` reports when speech is playing, so a listener can ignore its own voice.
+- Each finished utterance can be written to a WAV file, for checking speech you can't hear.
+- With the `testing` feature you get `RecordingSink`, a hand-driven `ManualTts`, and `check_sink`, which checks that your own sink behaves as Speak needs.
+
+#### One listening pipeline for push-to-talk and hands-free · 2026-12-21 10:59 · tkwtwyxr
+
+`simply_voice::hear` turns microphone or call frames and push-to-talk presses into finished utterances, with no device code of its own. Feed it through `input_channel()` (`InputTx::offer` never blocks: a full queue drops the frame and counts it), start it with `Hear::spawn`, and read `HearEvent`s: `Listening`, `Partial`, `BargeIn`, `Transcribing`, `Utterance` (with who spoke and when), `Discarded`, `SttReopened` and `SttSwapped`.
+
+- **Hold-to-talk or hands-free**, set by `HearConfig::policy`. Hold-to-talk opens a fresh session per hold only where the provider's profile asks for it (Kyutai), and otherwise keeps one session open.
+- **Hands-free** ends a turn on the speech detector, on the provider's own end of turn, or early. Kyutai's trailing last word is kept, and Voxtral's predicted end closes the turn 250 ms sooner. Each provider's timing comes from its `hear::profile` row, so a provider update needs no host change.
+- **Barge-in triggers are a setting.** The default is the push-to-talk key only. A host whose own voice can't reach its microphone can add sustained speech and real words ("mhm" doesn't count).
+- **An echo gate** (`EchoGate` over any `Busy` signal) keeps the host's own speech or actions from being heard. An utterance cut off by it ends as `Interrupted`.
+- **A lost session is reopened** with backoff from 1 s to 30 s. Audio heard meanwhile reaches the new session, and the turns the old one owed end with what was heard. `Hear::swap_stt` changes provider between turns, never mid-turn.
+
 #### A model's reply, said as plain sentences · 2026-12-21 10:38 · vnytswsy
 
 `simply_voice::speak::SpokenText` turns text written for a screen into what a voice should say, delta by delta as a model streams it. Markdown, code blocks, JSON, screen coordinates, emoji and mentions are not read out. A URL is dropped or said as its host, and a file path can be said as its file name. Each line, list item and table row becomes a sentence, and the text ends with a full stop. Optional caps limit how many sentences, or about how many characters, are spoken. Any split of a reply into deltas gives the same spoken text as the whole reply.
