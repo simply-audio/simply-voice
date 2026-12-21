@@ -6,6 +6,18 @@ it is folded in here on landing.
 
 ## Unreleased
 
+#### Load a voice provider by its name · 2026-12-21 10:31 · wmxrkyyo
+
+- `simply_voice::providers::load_stt("kyutai", &env)` builds a streaming speech-to-text provider from its id and returns it with its timing profile. `load_tts` does the same for text-to-speech. The STT ids are `kyutai`, `voxtral`, `gemini`, `elevenlabs` and `whisper`; the TTS ids are `pocket-tts`, `voxtral`, `gemini` and `elevenlabs`. Each stays behind its crate feature, and `stt_ids()` and `tts_ids()` list the ones your build has.
+- Keys and settings come through a lookup you pass in, for example `providers::env` for environment variables, or your own per-tenant keys. A missing key is an error that names the variable: `MISTRAL_API_KEY`, `GEMINI_API_KEY` (or `GOOGLE_API_KEY`), or `ELEVENLABS_API_KEY`. `VOXTRAL_BASE_URL` selects a local Voxtral server, `WHISPER_MODEL` is Whisper's model file, `KYUTAI_REPO` and `KYUTAI_EOT_*` tune Kyutai, and `POCKET_TTS_VOICE` is pocket-tts's default voice.
+- `providers::profile` holds the timing each STT provider was measured to need. Kyutai gets a 1000 ms flush, a 500 ms hold and a session per utterance. Realtime Voxtral closes a turn 250 ms after its early end. Gemini and the batch providers get the rows their capabilities imply.
+
+#### Shared audio pieces, a speech-detector trait and test fakes · 2026-12-21 10:32 · lwvqylru
+
+- `simply_voice::audio` gains what a voice pipeline needs around a provider: `Frame` and `FRAME` (20 ms of mono PCM16), `Framer` (any device's interleaved samples into frames at the STT's rate), `Resampler` (a streaming polyphase windowed-sinc filter between any two rates, with no image or alias above about 80 dB), and `rms`, `pcm16_bytes`, `pcm16_samples` and `samples_in`. `Busy` is the one signal an echo gate needs: anything that is speaking or acting for the user.
+- `simply_voice::vad::SpeechDetector` is the seam for speech detection, on a clock you pass, so a pipeline is testable on explicit `Instant`s. `VoiceActivityDetector` implements it and gains `process_at`, `process_silence_at`, `with_pre_roll` and `reset`; `process` and `process_silence` work as before. `default_detector(&DetectorConfig)` builds the detector every pipeline uses, with your end silence and pre-roll.
+- The new `testing` feature has fakes for code built on simply-voice: synthetic PCM (`testing::pcm`), `ScriptedStt` (ends turns with an ASR delay, eager or batch, or driven by hand; counts opens), `FakeTts` (sentences that fail or stall on cue) and `ScriptedDetector`. None opens a device, loads a model or touches the network.
+
 ## 0.4.0 · 2026-12-21
 
 #### Builds on Rust 1.95 · 2026-12-21 07:08 · pkutvwtv
