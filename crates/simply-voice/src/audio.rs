@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 mod frame;
 mod resample;
+pub(crate) mod wav;
 
 pub use frame::{pcm16_bytes, pcm16_samples, rms, samples_in, Frame, Framer, FRAME};
 pub use resample::Resampler;

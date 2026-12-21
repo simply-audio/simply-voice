@@ -337,6 +337,9 @@ fn into_format(audio: Audio, format: AudioFormat) -> Result<bytes::Bytes> {
     Ok(audio.to_encoding(format.encoding))
 }
 
+/// A sentence ends with one of these, then whitespace or the text's end.
+pub(crate) const SENTENCE_ENDS: [char; 4] = ['.', '!', '?', '…'];
+
 /// Sentences shorter than this are joined to the next one: a synthesis call
 /// per "Hi." costs more in latency than it saves.
 const MIN_SENTENCE_CHARS: usize = 24;
@@ -379,7 +382,7 @@ impl SentenceChunker {
             self.piece.push(c);
             if c == '\n' {
                 self.cut(&mut out);
-            } else if matches!(c, '.' | '!' | '?' | '…') {
+            } else if SENTENCE_ENDS.contains(&c) {
                 self.after_end = true;
             }
         }

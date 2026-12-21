@@ -36,32 +36,6 @@ impl ElevenLabsProvider {
         self.tts_model = model.into();
         self
     }
-
-    /// Build a WAV file from PCM16 LE bytes for upload.
-    fn pcm16_to_wav(data: &[u8], sample_rate: u32) -> Vec<u8> {
-        let channels: u16 = 1;
-        let bits_per_sample: u16 = 16;
-        let byte_rate = sample_rate * channels as u32 * bits_per_sample as u32 / 8;
-        let block_align = channels * bits_per_sample / 8;
-        let data_len = data.len() as u32;
-
-        let mut wav = Vec::with_capacity(44 + data.len());
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
-        wav.extend_from_slice(b"WAVE");
-        wav.extend_from_slice(b"fmt ");
-        wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
-        wav.extend_from_slice(&channels.to_le_bytes());
-        wav.extend_from_slice(&sample_rate.to_le_bytes());
-        wav.extend_from_slice(&byte_rate.to_le_bytes());
-        wav.extend_from_slice(&block_align.to_le_bytes());
-        wav.extend_from_slice(&bits_per_sample.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data_len.to_le_bytes());
-        wav.extend_from_slice(data);
-        wav
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -71,7 +45,7 @@ impl ElevenLabsProvider {
 #[async_trait]
 impl SttProvider for ElevenLabsProvider {
     async fn transcribe(&self, audio: AudioChunk) -> Result<Transcription> {
-        let wav = Self::pcm16_to_wav(&audio.data, 16_000);
+        let wav = crate::audio::wav::pcm16(&audio.data, 16_000);
 
         let part = reqwest::multipart::Part::bytes(wav)
             .file_name("audio.wav")
@@ -128,7 +102,7 @@ impl SttProvider for ElevenLabsProvider {
                 return;
             }
 
-            let wav = Self::pcm16_to_wav(&all_data, 16_000);
+            let wav = crate::audio::wav::pcm16(&all_data, 16_000);
             let part = match reqwest::multipart::Part::bytes(wav)
                 .file_name("audio.wav")
                 .mime_str("audio/wav") {

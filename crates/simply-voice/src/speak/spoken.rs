@@ -1,36 +1,37 @@
-//! What of a model's text is spoken: the words, as plain sentences, without
-//! what a screen shows and a voice can't say.
-//!
-//! [`SpokenText`] holds the options; [`SpokenText::stream`] gives a
-//! [`SpokenStream`] that takes the text delta by delta, as a model streams
-//! it, and gives back what can be said now. [`SpokenText::clean`] does a
-//! whole text at once. Any split of a text into deltas gives the same
-//! spoken text as the whole.
-//!
-//! What goes:
-//!
-//! - markdown: emphasis and strike markers, headings, list bullets and
-//!   numbers, quotes, rules, a link's target (its text is kept);
-//! - code: fenced blocks (`` ``` `` or `~~~`) and inline spans of more than
-//!   one word. A one-word span (`` `cmd+return` ``) is said without its
-//!   backticks, and a text that is nothing but a fenced block says the block;
-//! - JSON objects (`{…}`, across lines too) and points such as `(512, 300)`
-//!   or `[x=100, y=900]`, with an `at` or `to` left dangling before one;
-//! - URLs, or each said as its host ([`SpokenText::urls_to_host`]);
-//! - emoji, `:shortcodes:`, and `<…>` mentions and custom emoji.
-//!
-//! What changes: a file path may be said as its file name
-//! ([`SpokenText::paths_to_file_names`]); a table row is read as its cells,
-//! joined by commas; each line becomes a sentence; and the text ends with a
-//! sentence end, a dangling `:`, `;` or `,` becoming a full stop.
-//!
-//! A construct can arrive in pieces (a URL, a fence, `**`, a JSON object),
-//! so the last, unfinished word is held until the whitespace after it
-//! arrives, and a bracket that may still turn out to be a point or JSON
-//! holds what follows until it closes or the text ends.
+//! What of a model's text is spoken: [`SpokenText`] and its rules.
 
-/// How a model's text is said. The default drops URLs, keeps paths as they
-/// are, and has no cap.
+use crate::provider::streaming_tts::SENTENCE_ENDS;
+
+/// How a model's text is said: the words, as plain sentences, without what
+/// a screen shows and a voice can't say. The default drops URLs, keeps paths
+/// as they are, and has no cap.
+///
+/// [`SpokenText::stream`] gives a [`SpokenStream`] that takes the text delta
+/// by delta, as a model streams it, and gives back what can be said now. [`SpokenText::clean`] does a
+/// whole text at once. Any split of a text into deltas gives the same
+/// spoken text as the whole.
+///
+/// What goes:
+///
+/// - markdown: emphasis and strike markers, headings, list bullets and
+///   numbers, quotes, rules, a link's target (its text is kept);
+/// - code: fenced blocks (`` ``` `` or `~~~`) and inline spans of more than
+///   one word. A one-word span (`` `cmd+return` ``) is said without its
+///   backticks, and a text that is nothing but a fenced block says the block;
+/// - JSON objects (`{…}`, across lines too) and points such as `(512, 300)`
+///   or `[x=100, y=900]`, with an `at` or `to` left dangling before one;
+/// - URLs, or each said as its host ([`SpokenText::urls_to_host`]);
+/// - emoji, `:shortcodes:`, and `<…>` mentions and custom emoji.
+///
+/// What changes: a file path may be said as its file name
+/// ([`SpokenText::paths_to_file_names`]); a table row is read as its cells,
+/// joined by commas; each line becomes a sentence; and the text ends with a
+/// sentence end, a dangling `:`, `;` or `,` becoming a full stop.
+///
+/// A construct can arrive in pieces (a URL, a fence, `**`, a JSON object),
+/// so the last, unfinished word is held until the whitespace after it
+/// arrives, and a bracket that may still turn out to be a point or JSON
+/// holds what follows until it closes or the text ends.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SpokenText {
     /// The most sentences said; the rest of the text is not.
@@ -66,7 +67,7 @@ impl SpokenText {
     }
 }
 
-/// One reply's text on its way to speech: see the [module docs](self).
+/// One reply's text on its way to speech: see [`SpokenText`].
 #[derive(Clone, Debug)]
 pub struct SpokenStream {
     clean: Cleaner,
@@ -109,8 +110,6 @@ fn words(text: &str) -> String {
     text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect::<Vec<_>>().join(" ")
 }
 
-/// A sentence ends with one of these (then whitespace, or the text's end).
-const ENDS: [char; 4] = ['.', '!', '?', '…'];
 /// Held until something follows: at the text's end they become a full stop.
 const SOFT: [char; 3] = [',', ';', ':'];
 /// Said after a sentence's end without ending it again.
@@ -213,7 +212,7 @@ impl Cleaner {
             *self = self.fresh();
             self.process(&code, &mut out);
         }
-        if self.started && (self.pending.take().is_some() || !ENDS.contains(&self.last)) {
+        if self.started && (self.pending.take().is_some() || !SENTENCE_ENDS.contains(&self.last)) {
             out.push('.');
         }
         *self = self.fresh();
@@ -463,11 +462,11 @@ impl Cleaner {
             // one said, and one stop is enough.
             self.gap = Gap::None;
             if self.pending.is_some() {
-                if ENDS.contains(&c) {
+                if SENTENCE_ENDS.contains(&c) {
                     self.pending = None;
                     self.put(c, out);
                 }
-            } else if !ENDS.contains(&self.last) {
+            } else if !SENTENCE_ENDS.contains(&self.last) {
                 self.put(c, out);
             }
             return;
@@ -476,7 +475,7 @@ impl Cleaner {
             out.push(p);
         }
         if self.started {
-            let punctuated = ENDS.contains(&self.last) || SOFT.contains(&self.last);
+            let punctuated = SENTENCE_ENDS.contains(&self.last) || SOFT.contains(&self.last);
             match self.gap {
                 Gap::None => {}
                 Gap::Space => out.push(' '),
@@ -719,7 +718,7 @@ impl Cap {
         }
         self.held.push(c);
         self.held_chars += 1;
-        if ENDS.contains(&c) {
+        if SENTENCE_ENDS.contains(&c) {
             self.after_end = true;
         }
         match self.max_chars {

@@ -115,33 +115,6 @@ impl GeminiProvider {
     fn generate_url(&self, model: &str) -> String {
         format!("{}/{model}:generateContent?key={}", self.base_url.trim_end_matches('/'), self.api_key)
     }
-
-    /// Build a WAV file from 16kHz mono PCM16 LE bytes so Gemini accepts it
-    /// via `inline_data` with `audio/wav`.
-    fn pcm16_to_wav(data: &[u8], sample_rate: u32) -> Vec<u8> {
-        let channels: u16 = 1;
-        let bits_per_sample: u16 = 16;
-        let byte_rate = sample_rate * channels as u32 * bits_per_sample as u32 / 8;
-        let block_align = channels * bits_per_sample / 8;
-        let data_len = data.len() as u32;
-
-        let mut wav = Vec::with_capacity(44 + data.len());
-        wav.extend_from_slice(b"RIFF");
-        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
-        wav.extend_from_slice(b"WAVE");
-        wav.extend_from_slice(b"fmt ");
-        wav.extend_from_slice(&16u32.to_le_bytes());
-        wav.extend_from_slice(&1u16.to_le_bytes());
-        wav.extend_from_slice(&channels.to_le_bytes());
-        wav.extend_from_slice(&sample_rate.to_le_bytes());
-        wav.extend_from_slice(&byte_rate.to_le_bytes());
-        wav.extend_from_slice(&block_align.to_le_bytes());
-        wav.extend_from_slice(&bits_per_sample.to_le_bytes());
-        wav.extend_from_slice(b"data");
-        wav.extend_from_slice(&data_len.to_le_bytes());
-        wav.extend_from_slice(data);
-        wav
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -151,7 +124,7 @@ impl GeminiProvider {
 #[async_trait]
 impl SttProvider for GeminiProvider {
     async fn transcribe(&self, audio: AudioChunk) -> Result<Transcription> {
-        let wav = Self::pcm16_to_wav(&audio.data, crate::audio::SAMPLE_RATE);
+        let wav = crate::audio::wav::pcm16(&audio.data, crate::audio::SAMPLE_RATE);
         let b64 = STANDARD.encode(&wav);
 
         let body = json!({
@@ -202,7 +175,7 @@ impl SttProvider for GeminiProvider {
                 return;
             }
 
-            let wav = Self::pcm16_to_wav(&buffer, crate::audio::SAMPLE_RATE);
+            let wav = crate::audio::wav::pcm16(&buffer, crate::audio::SAMPLE_RATE);
             let b64 = STANDARD.encode(&wav);
             let body = json!({
                 "contents": [{
