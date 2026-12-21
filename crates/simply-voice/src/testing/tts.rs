@@ -3,10 +3,17 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use async_trait::async_trait;
 use futures::stream::{self, StreamExt};
+use tokio::sync::mpsc;
 
 use crate::audio::AudioFormat;
-use crate::provider::{AudioStream, SentenceStreamingTts, SentenceTts, StreamingTts};
+use crate::provider::{
+    AudioStream, SentenceStreamingTts, SentenceTts, StreamingTts, StreamingTtsConfig, TtsEvent, TtsInput, TtsSession,
+};
+
+/// How many inputs and events a manual session buffers.
+const CHANNEL: usize = 256;
 
 /// The text that makes a sentence fail.
 const FAIL: &str = "fail";
@@ -89,10 +96,67 @@ impl SentenceTts for FakeTts {
     }
 }
 
+/// The test's end of a hand-driven session ([`ManualTts`]): what the
+/// caller sent arrives on `inputs`, and the test sends the provider's
+/// events on `events`. Dropping `events` closes the session from the
+/// provider's side.
+pub struct ManualTtsSession {
+    /// The voice it was opened with.
+    pub voice: String,
+    pub inputs: mpsc::Receiver<TtsInput>,
+    pub events: mpsc::Sender<TtsEvent>,
+}
+
+/// A [`StreamingTts`] whose sessions the test drives: each open hands a
+/// [`ManualTtsSession`] to the receiver [`ManualTts::new`] returns.
+pub struct ManualTts {
+    format: AudioFormat,
+    sessions: mpsc::UnboundedSender<ManualTtsSession>,
+    opens: Mutex<usize>,
+    fail_opens: Mutex<usize>,
+}
+
+impl ManualTts {
+    /// Sessions that declare `format`, and where the test gets them.
+    pub fn new(format: AudioFormat) -> (Arc<Self>, mpsc::UnboundedReceiver<ManualTtsSession>) {
+        let (sessions, rx) = mpsc::unbounded_channel();
+        (Arc::new(Self { format, sessions, opens: Mutex::new(0), fail_opens: Mutex::new(0) }), rx)
+    }
+
+    /// The next `n` opens fail (they are counted all the same).
+    pub fn fail_opens(&self, n: usize) {
+        *self.fail_opens.lock().unwrap() = n;
+    }
+
+    /// Opens asked for, failed ones included.
+    pub fn opens(&self) -> usize {
+        *self.opens.lock().unwrap()
+    }
+}
+
+#[async_trait]
+impl StreamingTts for ManualTts {
+    async fn open(&self, cfg: StreamingTtsConfig) -> anyhow::Result<TtsSession> {
+        *self.opens.lock().unwrap() += 1;
+        {
+            let mut fail = self.fail_opens.lock().unwrap();
+            if *fail > 0 {
+                *fail -= 1;
+                anyhow::bail!("fake open failure");
+            }
+        }
+        let (in_tx, in_rx) = mpsc::channel(CHANNEL);
+        let (ev_tx, ev_rx) = mpsc::channel(CHANNEL);
+        self.sessions
+            .send(ManualTtsSession { voice: cfg.voice, inputs: in_rx, events: ev_tx })
+            .map_err(|_| anyhow::anyhow!("the test stopped taking sessions"))?;
+        Ok((self.format, in_tx, ev_rx))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::provider::{StreamingTtsConfig, TtsEvent, TtsInput};
 
     #[tokio::test]
     async fn sentences_speak_fail_and_stall_on_cue() {

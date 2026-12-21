@@ -21,6 +21,7 @@ pub use provider::{
 };
 pub use session::{VoiceEvent, VoiceInput, VoiceState};
 pub use speak::{SpokenStream, SpokenText};
+pub use speak::{AudioSink, Feed, Speak, SpeakHandle, SpeakOptions, Spoken};
 pub use vad::{VoiceActivityDetector, VadEvent};
 pub use vad::{default_detector, DetectorConfig, DetectorKind, SpeechDetector};
 

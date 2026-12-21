@@ -13,13 +13,20 @@
 //!   fail or stall on cue.
 //! - [`ScriptedDetector`]: a [`SpeechDetector`](crate::vad::SpeechDetector)
 //!   with no thresholds to tune: a loud frame is speech.
+//! - [`ManualTts`]: a [`StreamingTts`](crate::StreamingTts) whose sessions
+//!   the test drives by hand.
+//! - [`RecordingSink`]: an [`AudioSink`](crate::AudioSink) that records
+//!   what it plays, and [`check_sink`], what every sink must do.
 
 pub mod pcm;
 
 mod detector;
+mod sink;
 mod stt;
 mod tts;
 
 pub use detector::{DetectorCall, ScriptedDetector};
 pub use stt::{ScriptedSession, ScriptedStt, SttGot};
 pub use tts::FakeTts;
+pub use tts::{ManualTts, ManualTtsSession};
+pub use sink::{check_sink, RecordingSink, CLEAR_BUDGET};
