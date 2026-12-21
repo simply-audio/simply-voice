@@ -17,7 +17,7 @@ mod spoken;
 mod wav;
 
 pub use feed::{Feed, FeedReader, FEED_MAX_STARVED, FEED_TICK};
-pub use pipeline::{Speak, SpeakHandle, SpeakOptions, Spoken};
+pub use pipeline::{FirstAudio, Speak, SpeakHandle, SpeakOptions, Spoken};
 pub use sink::AudioSink;
 pub use spoken::{already_said, SpokenStream, SpokenText};
 

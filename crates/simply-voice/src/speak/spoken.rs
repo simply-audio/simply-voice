@@ -75,7 +75,9 @@ pub struct SpokenStream {
 }
 
 impl SpokenStream {
-    /// More of the text; what of it can be said now.
+    /// More of the text; what of it can be said now. It gives whole words
+    /// only, so a sentence end at the end of what it gives has ended: what
+    /// is said next starts with whitespace.
     pub fn push(&mut self, delta: &str) -> String {
         if self.cap.done {
             return String::new();

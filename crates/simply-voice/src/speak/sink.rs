@@ -14,6 +14,18 @@ pub trait AudioSink: Send + Sync {
     /// Queue `samples` (mono, at `rate`) to play after what is queued.
     fn play(&self, samples: Vec<f32>, rate: u32);
 
+    /// [`AudioSink::play`], and call `playing` once the first of these
+    /// samples starts playing; never, if they are cleared first.
+    /// [`super::Speak`] uses it for the first audio a
+    /// [`super::SpeakHandle::on_first_audio`] watches. The default plays
+    /// and calls `playing` at once, which is right for a sink that starts
+    /// what it is given; a sink that is read later ([`super::Feed`]) calls
+    /// it when its reader reaches them.
+    fn play_marked(&self, samples: Vec<f32>, rate: u32, playing: Box<dyn FnOnce() + Send>) {
+        self.play(samples, rate);
+        playing();
+    }
+
     /// Silence now and drop what is queued; later `play`s are heard.
     /// Never blocks.
     fn clear(&self);

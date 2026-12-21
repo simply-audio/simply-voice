@@ -279,6 +279,33 @@ fn split_at_chars<'a>(text: &'a str, cuts: &[usize]) -> Vec<&'a str> {
     pieces
 }
 
+/// The sentences Speak sends for `deltas`, ended as a reply ends.
+fn sentences(opts: &SpokenText, deltas: &[&str]) -> Vec<String> {
+    let (mut reply, mut chunker) = (opts.stream(), crate::provider::SentenceChunker::new());
+    let mut out: Vec<String> = deltas.iter().flat_map(|d| super::super::pipeline::reply_sentences(&mut reply, &mut chunker, d)).collect();
+    out.extend(chunker.push(&reply.finish()));
+    out.extend(chunker.finish());
+    out
+}
+
+/// Any split of a text into deltas gives Speak the same sentences as the
+/// whole, though each goes as soon as it has ended.
+#[test]
+fn any_split_gives_the_same_sentences() {
+    for opts in [chat(), chat_line(), desktop()] {
+        for text in TEXTS {
+            let whole = crate::provider::split_sentences(&opts.clean(text));
+            assert_eq!(sentences(&opts, &[text]), whole, "{text:?} whole");
+            for cut in 0..=text.chars().count() {
+                assert_eq!(sentences(&opts, &split_at_chars(text, &[cut])), whole, "{text:?} cut at {cut}");
+            }
+            let chars: Vec<String> = text.chars().map(String::from).collect();
+            let one_by_one: Vec<&str> = chars.iter().map(String::as_str).collect();
+            assert_eq!(sentences(&opts, &one_by_one), whole, "{text:?} char by char");
+        }
+    }
+}
+
 /// Any split of a text into deltas gives the same spoken text as the whole.
 #[test]
 fn any_split_gives_the_same_spoken_text() {

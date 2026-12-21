@@ -3,6 +3,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::pending;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,31 @@ pub struct Spoken {
     pub stopped: bool,
 }
 
+/// When the first audio of the speech a [`SpeakHandle::on_first_audio`]
+/// watches came: given to its callback once each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstAudio {
+    /// The TTS gave it, and it was queued on the sink.
+    Synthesized(Instant),
+    /// It started playing ([`AudioSink::play_marked`]).
+    Playable(Instant),
+}
+
+/// A [`SpeakHandle::on_first_audio`] callback, shared by the utterances
+/// queued while it was set.
+struct Watch {
+    on_first_audio: Box<dyn Fn(FirstAudio) + Send + Sync>,
+    /// Some utterance it watches got audio: it is told no more.
+    fired: AtomicBool,
+}
+
+impl Watch {
+    /// Whether this is the first audio it hears of.
+    fn first(&self) -> bool {
+        !self.fired.swap(true, Ordering::Relaxed)
+    }
+}
+
 /// One flushed sentence waiting for its answer.
 struct Utterance {
     id: u64,
@@ -52,6 +78,8 @@ struct Utterance {
     sent: bool,
     /// Its first audio reached the sink.
     heard: bool,
+    /// The first-audio watch set when it was queued.
+    watch: Option<Arc<Watch>>,
 }
 
 /// What a waiting [`SpeakHandle::say`] reads.
@@ -78,6 +106,8 @@ struct State {
     reply: Option<SpokenStream>,
     chunker: SentenceChunker,
     says: HashMap<u64, SayRecord>,
+    /// Given to every utterance queued while it is set.
+    watch: Option<Arc<Watch>>,
 }
 
 /// What the handles ask of the pump, in order.
@@ -111,7 +141,8 @@ impl Shared {
         for text in sentences {
             let id = st.next_id;
             st.next_id += 1;
-            st.utterances.push_back(Utterance { id, text: text.clone(), say, sent: false, heard: false });
+            let watch = st.watch.clone();
+            st.utterances.push_back(Utterance { id, text: text.clone(), say, sent: false, heard: false, watch });
             // The pump only ends with the `Speak`, which closes the state first.
             let _ = self.cmds.send(Cmd::Sentence { id, text });
         }
@@ -156,11 +187,16 @@ impl Shared {
 /// cleaned for speech by one [`SpokenStream`] per reply (so the reply's
 /// caps count across its flushes), cut into sentences by a
 /// [`SentenceChunker`], and each sentence is sent to the session as its own
-/// flushed utterance: the first plays while the next is synthesized, and a
-/// sentence that fails is reported while the others still play.
+/// flushed utterance as soon as the whitespace after its end arrives, with
+/// no wait for the next delta: the first plays while the next is
+/// synthesized, and a sentence that fails is reported while the others
+/// still play.
 /// [`SpeakHandle::flush`] sends the rest now (before a tool call);
 /// [`SpeakHandle::end_reply`] does too and ends the reply.
-/// [`SpeakHandle::say`] speaks a whole text and resolves once it is heard.
+/// [`SpeakHandle::say`] speaks a whole text and resolves once it is heard;
+/// [`SpeakHandle::queue`] queues one and returns at once.
+/// [`SpeakHandle::on_first_audio`] tells the host when the speech it
+/// watches first has audio, and when that audio plays.
 ///
 /// **Audio out.** The pump reads the session's events, resamples the audio
 /// to the sink's rate with a [`Resampler`] and queues it on the
@@ -206,6 +242,7 @@ impl Speak {
             reply: None,
             chunker: SentenceChunker::new(),
             says: HashMap::new(),
+            watch: None,
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
@@ -267,7 +304,8 @@ pub struct SpeakHandle {
 
 impl SpeakHandle {
     /// More of the reply's text: cleaned, and each sentence spoken as soon
-    /// as it is complete.
+    /// as it is complete, which is once the whitespace after its end has
+    /// arrived: `"Hi Chris, good to hear you! "` goes to the TTS now.
     pub async fn text(&self, delta: &str) {
         let mut guard = self.shared.state();
         let st = &mut *guard;
@@ -275,8 +313,7 @@ impl SpeakHandle {
             return;
         }
         let reply = st.reply.get_or_insert_with(|| self.shared.reply_text.stream());
-        let said = reply.push(delta);
-        let sentences = st.chunker.push(&said);
+        let sentences = reply_sentences(reply, &mut st.chunker, delta);
         self.shared.enqueue(st, sentences, None);
     }
 
@@ -311,10 +348,7 @@ impl SpeakHandle {
     /// without its caps. Resolves once it has been heard (its sentences are
     /// answered and the sink is idle) or stopped.
     pub async fn say(&self, text: &str) -> Spoken {
-        let cleaned = self.shared.say_text.clean(text);
-        let mut chunker = SentenceChunker::new();
-        let mut sentences = chunker.push(&cleaned);
-        sentences.extend(chunker.finish());
+        let sentences = self.say_sentences(text);
         let mut spoken = Spoken { sentences: sentences.len(), ..Spoken::default() };
         if sentences.is_empty() {
             return spoken;
@@ -354,6 +388,56 @@ impl SpeakHandle {
                 _ = tokio::time::sleep(POLL) => {}
             }
         }
+    }
+
+    /// Queue `text` whole, after what is queued, cleaned as
+    /// [`SpeakHandle::say`] cleans it, and return at once: its sentences
+    /// play in order after everything queued before this call, and before
+    /// anything queued after it. Returns how many sentences were queued.
+    /// The rest of a reply that is not yet a whole sentence stays where it
+    /// is, as it does for `say`: it follows once it is complete.
+    pub fn queue(&self, text: &str) -> usize {
+        let sentences = self.say_sentences(text);
+        let n = sentences.len();
+        let mut st = self.shared.state();
+        if st.closed {
+            return 0;
+        }
+        self.shared.enqueue(&mut st, sentences, None);
+        n
+    }
+
+    /// `text` cleaned for [`SpeakHandle::say`] and cut into sentences.
+    fn say_sentences(&self, text: &str) -> Vec<String> {
+        let cleaned = self.shared.say_text.clean(text);
+        let mut chunker = SentenceChunker::new();
+        let mut sentences = chunker.push(&cleaned);
+        sentences.extend(chunker.finish());
+        sentences
+    }
+
+    /// Watch the speech queued from now on, by any handle (reply text,
+    /// [`SpeakHandle::say`], [`SpeakHandle::queue`]): `f` is called with
+    /// [`FirstAudio::Synthesized`] when the first of it to have audio gets
+    /// its first chunk, and with [`FirstAudio::Playable`] when that chunk
+    /// starts playing; then never again. A host sets it as a turn starts to
+    /// time the turn's speech, and clears it
+    /// ([`SpeakHandle::clear_first_audio`]) as the turn ends.
+    ///
+    /// Replaces the watch set before; speech already queued keeps the
+    /// one set when it was queued. `f` is dropped once it is cleared or
+    /// replaced and the speech it watches is answered, stopped or played.
+    /// It is called from the pump or the sink, sometimes under their
+    /// locks: it must return at once and must not call into this `Speak`.
+    pub fn on_first_audio(&self, f: impl Fn(FirstAudio) + Send + Sync + 'static) {
+        let watch = Watch { on_first_audio: Box::new(f), fired: AtomicBool::new(false) };
+        self.shared.state().watch = Some(Arc::new(watch));
+    }
+
+    /// Speech queued from now on is not watched; speech already queued
+    /// keeps its watch.
+    pub fn clear_first_audio(&self) {
+        self.shared.state().watch = None;
     }
 
     /// Silence now: clear the sink, cancel the synthesis in flight, drop
@@ -607,16 +691,25 @@ impl Pump {
         if samples.is_empty() {
             return;
         }
+        let mut watch = None;
         if let Some(u) = st.utterances.front_mut().filter(|u| !u.heard) {
             u.heard = true;
             if let Some(record) = u.say.and_then(|id| st.says.get_mut(&id)) {
                 record.first_audio.get_or_insert_with(|| record.started.elapsed());
             }
+            watch = u.watch.take().filter(|w| w.first());
         }
         if self.wav_path.is_some() {
             self.wav.extend_from_slice(&samples);
         }
-        self.shared.sink.play(samples, rate);
+        match watch {
+            Some(w) => {
+                (w.on_first_audio)(FirstAudio::Synthesized(Instant::now()));
+                let playing = Box::new(move || (w.on_first_audio)(FirstAudio::Playable(Instant::now())));
+                self.shared.sink.play_marked(samples, rate, playing);
+            }
+            None => self.shared.sink.play(samples, rate),
+        }
     }
 
     /// The session closed: what it owed failed; the next sentence opens a
@@ -652,6 +745,18 @@ impl Pump {
         drop(guard);
         self.shared.changed.notify_waiters();
     }
+}
+
+/// A reply delta's sentences that are complete: cleaned by `reply`, cut by
+/// `chunker`. A sentence end the cleaner gives last is followed by
+/// whitespace in the text, so its sentence is cut now rather than when the
+/// next delta brings that whitespace: a model that pauses after a sentence
+/// is not kept waiting for it.
+pub(super) fn reply_sentences(reply: &mut SpokenStream, chunker: &mut SentenceChunker, delta: &str) -> Vec<String> {
+    let said = reply.push(delta);
+    let mut sentences = chunker.push(&said);
+    sentences.extend(chunker.whitespace_follows());
+    sentences
 }
 
 async fn recv(rx: Option<&mut mpsc::Receiver<TtsEvent>>) -> Option<TtsEvent> {

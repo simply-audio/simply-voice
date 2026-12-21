@@ -18,6 +18,9 @@ pub const FEED_TICK: Duration = Duration::from_millis(20);
 /// How long a track pads late audio with silence before it ends.
 pub const FEED_MAX_STARVED: Duration = Duration::from_secs(5);
 
+/// Called once the sample at its position starts playing.
+type Mark = (u64, Box<dyn FnOnce() + Send>);
+
 #[derive(Default)]
 struct State {
     /// Mono samples waiting for the track.
@@ -32,6 +35,8 @@ struct State {
     starved: usize,
     /// More speech is on its way.
     more: bool,
+    /// Waiting for their sample to be handed to a track, oldest first.
+    marks: VecDeque<Mark>,
 }
 
 /// The queue a feed and its readers share.
@@ -94,12 +99,47 @@ impl AudioSink for Feed {
     }
 
     fn play(&self, samples: Vec<f32>, rate: u32) {
+        self.push(samples, rate, None);
+    }
+
+    fn play_marked(&self, samples: Vec<f32>, rate: u32, playing: Box<dyn FnOnce() + Send>) {
+        self.push(samples, rate, Some(playing));
+    }
+
+    fn clear(&self) {
+        let dropped = {
+            let mut st = self.queue.state();
+            st.samples.clear();
+            st.track = 0;
+            st.more = false;
+            std::mem::take(&mut st.marks)
+        };
+        drop(dropped);
+    }
+
+    fn is_idle(&self) -> bool {
+        self.queue.state().samples.is_empty()
+    }
+
+    fn more_coming(&self, more: bool) {
+        self.queue.state().more = more;
+    }
+}
+
+impl Feed {
+    /// Queue `samples`, starting a track if none reads; `playing` is
+    /// called once a track reads the first of them.
+    fn push(&self, samples: Vec<f32>, rate: u32, playing: Option<Box<dyn FnOnce() + Send>>) {
         debug_assert_eq!(rate, self.rate, "a feed plays at its own rate");
         if samples.is_empty() {
             return;
         }
         let start = {
             let mut st = self.queue.state();
+            if let Some(playing) = playing {
+                let at = st.queued;
+                st.marks.push_back((at, playing));
+            }
             st.queued += samples.len() as u64;
             st.samples.extend(samples);
             (st.track == 0).then(|| {
@@ -113,21 +153,6 @@ impl AudioSink for Feed {
             // Nobody listens for tracks any more: nobody would play it.
             let _ = self.tracks.send(FeedReader { queue: Arc::clone(&self.queue), track });
         }
-    }
-
-    fn clear(&self) {
-        let mut st = self.queue.state();
-        st.samples.clear();
-        st.track = 0;
-        st.more = false;
-    }
-
-    fn is_idle(&self) -> bool {
-        self.queue.state().samples.is_empty()
-    }
-
-    fn more_coming(&self, more: bool) {
-        self.queue.state().more = more;
     }
 }
 
@@ -143,6 +168,16 @@ impl FeedReader {
     /// Up to `out.len()` samples (at most a [`FEED_TICK`]): speech, else silence
     /// while more is coming; 0 once the track is over.
     pub fn read_samples(&self, out: &mut [f32]) -> usize {
+        let mut playing = Vec::new();
+        let n = self.read_locked(out, &mut playing);
+        // Outside the lock: a mark may take its own.
+        for (_, mark) in playing {
+            mark();
+        }
+        n
+    }
+
+    fn read_locked(&self, out: &mut [f32], playing: &mut Vec<Mark>) -> usize {
         let mut st = self.queue.state();
         if st.track != self.track {
             return 0;
@@ -163,6 +198,9 @@ impl FeedReader {
             *o = s;
         }
         st.played += n as u64;
+        while st.marks.front().is_some_and(|(at, _)| *at < st.played) {
+            playing.extend(st.marks.pop_front());
+        }
         n
     }
 

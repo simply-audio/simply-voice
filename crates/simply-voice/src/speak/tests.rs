@@ -1,7 +1,8 @@
 //! Speak's tests. Hermetic: a fake or hand-driven TTS and a recording sink
 //! or a feed nobody plays; no device, no model, no network.
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -148,16 +149,36 @@ async fn reply_text_is_spoken_sentence_by_sentence_as_it_streams() {
     h.text(" enough. And the second").await;
     until("the first sentence, before any flush", || tts.said() == [FIRST]).await;
     h.text(" one is long too!\nShort").await;
-    // The cleaner holds the line's end until the next word is whole.
-    h.text(" end").await;
-    until("the second sentence", || tts.said().len() == 2).await;
+    until("the second sentence, once the line break after it arrives", || tts.said().len() == 2).await;
     assert_eq!(tts.said()[1], SECOND);
+    h.text(" end").await;
     h.end_reply().await;
     until("the rest", || tts.said().len() == 3).await;
     assert_eq!(tts.said(), [FIRST, SECOND, LAST]);
     let (a, b, c) = (chars(FIRST), chars(SECOND), chars(LAST));
     until("all audio", || sink.chunks().len() == 6).await;
     assert_eq!(sink.chunks(), [a, a, b, b, c, c]);
+}
+
+/// A model that pauses after its first sentence: the sentence is spoken
+/// without waiting for another delta or a flush.
+#[tokio::test]
+async fn a_finished_sentence_goes_to_the_tts_without_another_delta() {
+    let sink = Arc::new(RecordingSink::instant());
+    let (_tts, _sessions, sp, mut far) = manual(AudioFormat::f32(24_000), sink).await;
+    let h = sp.handle();
+    h.text("Hi Chris, good").await;
+    h.text(" to hear you! ").await;
+    expect_inputs(&mut far, &[TtsInput::Text("Hi Chris, good to hear you!".into()), TtsInput::Flush]).await;
+    // Not before its end has arrived whole: "you!" could still go on.
+    h.text("And now the second one, still going!").await;
+    settle().await;
+    assert!(far.inputs.try_recv().is_err(), "the unfinished word is held");
+    h.text("\n").await;
+    expect_inputs(&mut far, &[TtsInput::Text("And now the second one, still going!".into()), TtsInput::Flush]).await;
+    h.end_reply().await;
+    settle().await;
+    assert!(far.inputs.try_recv().is_err(), "nothing was left to say");
 }
 
 #[tokio::test]
@@ -202,6 +223,141 @@ async fn each_sentence_is_its_own_flushed_utterance() {
     say_text(&h, "Second.").await;
     let want = [TtsInput::Text("Hello there.".into()), TtsInput::Flush, TtsInput::Text("Second.".into()), TtsInput::Flush];
     expect_inputs(&mut far, &want).await;
+}
+
+// ---- Queue ----
+
+#[tokio::test]
+async fn queue_returns_at_once_and_keeps_the_order() {
+    let sink = Arc::new(RecordingSink::held());
+    let (tts, sp) = fake(&sink).await;
+    let h = sp.handle();
+    h.text(&format!("{FIRST} Short")).await;
+    assert_eq!(h.queue(&format!("{SECOND} A queued line, cleaned like **say**")), 2);
+    assert_eq!(h.queue(" \n "), 0, "blank text queues nothing");
+    h.text(" end").await;
+    h.end_reply().await;
+    until("everything", || tts.said().len() == 4).await;
+    let queued = "A queued line, cleaned like say.";
+    assert_eq!(tts.said(), [FIRST, SECOND, queued, LAST], "in the order queued; the reply's unfinished sentence follows");
+    assert!(!sink.is_idle(), "queue never waited for the audio");
+    sink.finish();
+    drop(sp);
+    assert_eq!(h.queue(FIRST), 0, "a closed Speak queues nothing");
+}
+
+// ---- First audio ----
+
+type Heard = Arc<Mutex<Vec<FirstAudio>>>;
+
+fn watch(h: &SpeakHandle) -> Heard {
+    let heard: Heard = Arc::default();
+    let h2 = Arc::clone(&heard);
+    h.on_first_audio(move |mark| h2.lock().unwrap().push(mark));
+    heard
+}
+
+fn kinds(heard: &Heard) -> Vec<&'static str> {
+    heard
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|m| match m {
+            FirstAudio::Synthesized(_) => "synthesized",
+            FirstAudio::Playable(_) => "playable",
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn first_audio_is_told_once_for_the_speech_watched() {
+    let sink = Arc::new(RecordingSink::instant());
+    let (_tts, _sessions, sp, mut far) = manual(AudioFormat::f32(24_000), sink.clone()).await;
+    let h = sp.handle();
+    say_text(&h, "Said before the watch.").await;
+    expect_inputs(&mut far, &[TtsInput::Text("Said before the watch.".into()), TtsInput::Flush]).await;
+    let heard = watch(&h);
+    h.queue("A queued line.");
+    h.text("The reply's first sentence is here. ").await;
+    expect_inputs(&mut far, &[TtsInput::Text("A queued line.".into()), TtsInput::Flush]).await;
+    // The earlier speech is not watched.
+    far.events.send(audio(480, 0.5)).await.unwrap();
+    far.events.send(TtsEvent::UtteranceDone).await.unwrap();
+    until("the earlier speech", || sink.samples().len() == 480).await;
+    assert!(kinds(&heard).is_empty());
+    // A failed sentence has no audio: the next one's is the first.
+    far.events.send(TtsEvent::Error("no".into())).await.unwrap();
+    let t0 = Instant::now();
+    far.events.send(audio(480, 0.5)).await.unwrap();
+    until("the first audio", || kinds(&heard).len() == 2).await;
+    assert_eq!(kinds(&heard), ["synthesized", "playable"], "a push sink plays at once");
+    let at = heard.lock().unwrap().iter().map(|m| match *m { FirstAudio::Synthesized(t) | FirstAudio::Playable(t) => t }).collect::<Vec<_>>();
+    assert!(at[0] >= t0 && at[1] >= at[0]);
+    far.events.send(audio(480, 0.5)).await.unwrap();
+    far.events.send(TtsEvent::UtteranceDone).await.unwrap();
+    say_text(&h, "More speech, still watched.").await;
+    far.events.send(audio(480, 0.5)).await.unwrap();
+    until("all audio", || sink.samples().len() == 4 * 480).await;
+    settle().await;
+    assert_eq!(kinds(&heard).len(), 2, "told once");
+}
+
+#[tokio::test]
+async fn a_cleared_watch_is_let_go_once_its_speech_is_done() {
+    let sink = Arc::new(RecordingSink::instant());
+    let (_tts, _sessions, sp, mut far) = manual(AudioFormat::f32(24_000), sink.clone()).await;
+    let h = sp.handle();
+    let heard = watch(&h);
+    say_text(&h, "Watched, and stopped before any audio.").await;
+    h.clear_first_audio();
+    say_text(&h, "Not watched, after the clear.").await;
+    let first = [TtsInput::Text("Watched, and stopped before any audio.".into()), TtsInput::Flush];
+    expect_inputs(&mut far, &first).await;
+    expect_inputs(&mut far, &[TtsInput::Text("Not watched, after the clear.".into()), TtsInput::Flush]).await;
+    assert_eq!(Arc::strong_count(&heard), 2, "the speech queued while set holds the watch");
+    h.stop();
+    assert_eq!(Arc::strong_count(&heard), 1, "let go with that speech");
+    expect_inputs(&mut far, &[TtsInput::Cancel]).await;
+    far.events.send(TtsEvent::Cancelled).await.unwrap();
+    say_text(&h, "Not watched.").await;
+    expect_inputs(&mut far, &[TtsInput::Text("Not watched.".into()), TtsInput::Flush]).await;
+    far.events.send(audio(480, 0.5)).await.unwrap();
+    until("the audio", || sink.samples().len() == 480).await;
+    assert!(kinds(&heard).is_empty());
+}
+
+/// A feed's first audio is playable once a track reads it, not when it is
+/// queued.
+#[tokio::test]
+async fn a_feeds_first_audio_is_playable_once_read() {
+    let (feed, mut tracks) = Feed::new(24_000);
+    let (_tts, _sessions, sp, mut far) = manual(AudioFormat::f32(24_000), feed.clone()).await;
+    let h = sp.handle();
+    let heard = watch(&h);
+    say_text(&h, "Hi.").await;
+    expect_inputs(&mut far, &[TtsInput::Text("Hi.".into()), TtsInput::Flush]).await;
+    far.events.send(audio(480, 0.5)).await.unwrap();
+    until("synthesized", || kinds(&heard).len() == 1).await;
+    settle().await;
+    assert_eq!(kinds(&heard), ["synthesized"], "queued, not yet read");
+    let track = tracks.try_recv().expect("a track");
+    assert!(!read(&track, 10).is_empty());
+    assert_eq!(kinds(&heard), ["synthesized", "playable"]);
+}
+
+#[test]
+fn a_feed_drops_its_marks_on_clear() {
+    let (feed, mut tracks) = Feed::new(1_000);
+    let marked = Arc::new(AtomicBool::new(false));
+    let m = Arc::clone(&marked);
+    feed.play(vec![0.5; 10], 1_000);
+    feed.play_marked(vec![0.5; 10], 1_000, Box::new(move || m.store(true, Ordering::SeqCst)));
+    let track = tracks.try_recv().expect("a track");
+    assert_eq!(read(&track, 10).len(), 10);
+    assert!(!marked.load(Ordering::SeqCst), "its samples are not read yet");
+    feed.clear();
+    assert_eq!(Arc::strong_count(&marked), 1, "the mark is dropped, never called");
+    assert!(!marked.load(Ordering::SeqCst));
 }
 
 // ---- Stop (desktop speaker's tests) ----

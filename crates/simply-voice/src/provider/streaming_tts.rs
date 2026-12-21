@@ -397,6 +397,19 @@ impl SentenceChunker {
         (!rest.is_empty()).then(|| rest.to_string())
     }
 
+    /// Whitespace follows the text pushed so far, though it has not been
+    /// pushed yet: cut after a sentence end now, as that whitespace would,
+    /// without taking it. Returns the sentence that completes. Pushing the
+    /// whitespace later gives the same sentences as pushing it now.
+    pub(crate) fn whitespace_follows(&mut self) -> Option<String> {
+        if !std::mem::take(&mut self.after_end) {
+            return None;
+        }
+        let mut out = Vec::new();
+        self.cut(&mut out);
+        out.pop()
+    }
+
     /// Drop the text taken so far.
     pub fn clear(&mut self) {
         self.piece.clear();
