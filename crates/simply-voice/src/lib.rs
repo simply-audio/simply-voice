@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod hear;
 pub mod provider;
 pub mod providers;
 pub mod session;
