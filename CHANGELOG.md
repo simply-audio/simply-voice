@@ -6,6 +6,8 @@ it is folded in here on landing.
 
 ## Unreleased
 
+## 0.5.0 · 2026-12-21
+
 #### Speech starts sooner, reports its first audio, and lines can be queued · 2026-12-21 11:49 · ovpotlqr
 
 - A sentence that has ended goes to the voice at once. "Hi Chris, good to hear you! " no longer waits for the model's next words, so a model that pauses after its first sentence is heard without the pause. The words spoken are unchanged, however the text arrives.
