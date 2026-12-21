@@ -6,6 +6,10 @@ it is folded in here on landing.
 
 ## Unreleased
 
+#### A model's reply, said as plain sentences · 2026-12-21 10:38 · vnytswsy
+
+`simply_voice::speak::SpokenText` turns text written for a screen into what a voice should say, delta by delta as a model streams it. Markdown, code blocks, JSON, screen coordinates, emoji and mentions are not read out. A URL is dropped or said as its host, and a file path can be said as its file name. Each line, list item and table row becomes a sentence, and the text ends with a full stop. Optional caps limit how many sentences, or about how many characters, are spoken. Any split of a reply into deltas gives the same spoken text as the whole reply.
+
 #### Load a voice provider by its name · 2026-12-21 10:31 · wmxrkyyo
 
 - `simply_voice::providers::load_stt("kyutai", &env)` builds a streaming speech-to-text provider from its id and returns it with its timing profile. `load_tts` does the same for text-to-speech. The STT ids are `kyutai`, `voxtral`, `gemini`, `elevenlabs` and `whisper`; the TTS ids are `pocket-tts`, `voxtral`, `gemini` and `elevenlabs`. Each stays behind its crate feature, and `stt_ids()` and `tts_ids()` list the ones your build has.
