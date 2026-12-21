@@ -9,6 +9,7 @@ use std::sync::atomic::Ordering;
 use super::*;
 use crate::audio::samples_in;
 use crate::providers::profile::{BATCH, KYUTAI};
+use crate::{SttEvent, TurnEnd};
 
 fn cfg(policy: Policy) -> HearConfig {
     HearConfig { policy, ..HearConfig::default() }
@@ -153,23 +154,33 @@ async fn hands_free_ends_the_utterance_at_the_providers_end_of_turn() {
 
 #[tokio::test]
 async fn the_hold_keeps_a_last_word_that_follows_the_end_of_turn() {
-    // The words come out 12 steps late, the end of turn after 10 quiet
-    // steps: "w2" and "w3" follow it, as Kyutai's do.
-    let stt = Arc::new(ScriptedStt::words(12, 10));
-    let mut r = start(&stt, cfg(Policy::HandsFree), KYUTAI, EchoGate::new());
-    send(&r, louds(3)).await;
-    let _quiet = keep_quiet(r.tx.clone(), Duration::from_millis(1));
-    let seen = r.until_done().await;
-    assert_eq!(seen.last(), Some(&said("w1 w2 w3")));
+    // "w2" and "w3" follow the provider's end of turn, as Kyutai's do. The
+    // session is driven by hand: `ScriptedStt::words` never ends a turn
+    // with a word still due.
+    async fn heard(profile: SttProfile) -> Vec<E> {
+        let (stt, mut sessions) = ScriptedStt::manual(true);
+        let mut r = rig::<()>(cfg(Policy::HandsFree), Arc::new(stt), profile, EchoGate::new(), None);
+        let s = tokio::time::timeout(Duration::from_secs(5), sessions.recv()).await.unwrap().unwrap();
+        for ev in [
+            SttEvent::SpeechStarted,
+            SttEvent::Final("w1".into()),
+            SttEvent::TurnEnded { reason: TurnEnd::Silence },
+            SttEvent::SpeechStarted,
+            SttEvent::Final("w2".into()),
+            SttEvent::Final(" w3".into()),
+        ] {
+            s.events.send(ev).await.unwrap();
+        }
+        let _quiet = keep_quiet(r.tx.clone(), Duration::from_millis(1));
+        r.until_done().await
+    }
+
+    let seen = heard(KYUTAI).await;
+    assert_eq!(seen.last(), Some(&said("w1 w2 w3")), "{seen:?}");
 
     // Without the hold the utterance is cut after its first word.
-    let stt = Arc::new(ScriptedStt::words(12, 10));
-    let no_hold = SttProfile { hold: Duration::ZERO, ..KYUTAI };
-    let mut r = start(&stt, cfg(Policy::HandsFree), no_hold, EchoGate::new());
-    send(&r, louds(3)).await;
-    let _quiet = keep_quiet(r.tx.clone(), Duration::from_millis(1));
-    let seen = r.until_done().await;
-    assert_eq!(seen.last(), Some(&said("w1")));
+    let seen = heard(SttProfile { hold: Duration::ZERO, ..KYUTAI }).await;
+    assert_eq!(seen.last(), Some(&said("w1")), "{seen:?}");
 }
 
 #[tokio::test]

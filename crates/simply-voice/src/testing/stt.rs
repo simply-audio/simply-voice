@@ -55,7 +55,8 @@ enum Script {
 ///   Closing the input sends every word still due and ends an open turn
 ///   with `TurnEnded { Closed }`. [`ScriptedStt::eager`] adds Voxtral's
 ///   `EagerEnd` (the first quiet step after a word) and `Resumed` (a word
-///   after it).
+///   after it). It never sends a word after its own end of turn; drive a
+///   [`ScriptedStt::manual`] session to model Kyutai's trailing words.
 /// - [`ScriptedStt::batch`] doesn't end turns: each `EndOfTurn` answers with
 ///   the words since the previous one as one `Final` (none if there were
 ///   none) and `TurnEnded { Requested }`.
