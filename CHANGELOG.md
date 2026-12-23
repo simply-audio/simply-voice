@@ -6,6 +6,8 @@ it is folded in here on landing.
 
 ## Unreleased
 
+## 0.6.0 · 2026-12-23
+
 #### Voxtral 3.1 models, on-demand flush, and Hear/Speak options · 2026-12-23 13:38 · vluwultk
 
 Hosted Voxtral now defaults to `voxtral-mini-transcribe-realtime-3-1` and
