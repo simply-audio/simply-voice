@@ -592,7 +592,7 @@ impl SttProvider for KyutaiSttProvider {
 #[async_trait]
 impl StreamingStt for KyutaiSttProvider {
     fn caps(&self) -> SttCaps {
-        SttCaps { ends_turns: true, eager_end: false, sample_rate: crate::audio::SAMPLE_RATE }
+        SttCaps { ends_turns: true, eager_end: false, on_demand_flush: false, sample_rate: crate::audio::SAMPLE_RATE }
     }
 
     async fn open(&self, cfg: StreamingSttConfig) -> Result<SttSession> {
@@ -625,7 +625,7 @@ impl StreamingStt for KyutaiSttProvider {
             in_rx,
             |input| match input {
                 SttInput::Audio(chunk) => Some(chunk.data),
-                SttInput::EndOfTurn => None,
+                SttInput::EndOfTurn | SttInput::Flush => None,
             },
             emit,
         );

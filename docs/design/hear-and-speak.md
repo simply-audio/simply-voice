@@ -48,10 +48,13 @@ turn is being transcribed is kept for the next.
 - **Hold-to-talk** (the default): a press starts listening and the release
   ends it. Frames go to the provider while the key is held, with 300 ms of
   audio from just before the press. The release sends the provider's flush
-  silence and an end of turn, and the whole hold is one `Utterance`. A hold
-  under 250 ms is `Discard::ShortTap`. Where the profile says so, every hold
-  gets a fresh session that the release closes and drains (within 10 s); other
-  providers keep one session open.
+  silence and an end of turn, and the whole hold is one `Utterance`. When a
+  kept turn-ending provider supports on-demand flush (`SttCaps::on_demand_flush`,
+  e.g. Voxtral 3.1), the release also sends `SttInput::Flush` and finishes as
+  soon as `SttEvent::Flushed` arrives instead of waiting for silence or
+  `TurnEnded`. A hold under 250 ms is `Discard::ShortTap`. Where the profile
+  says so, every hold gets a fresh session that the release closes and drains
+  (within 10 s); other providers keep one session open.
 - **Hands-free**: one session hears everything.
   - A provider that **ends turns itself** gets every audible frame, plus
     silence while a turn may be open and for the profile's `silence_tail`
@@ -59,8 +62,15 @@ turn is being transcribed is kept for the next.
     hears. Its turn ends at the provider's end of turn, held `hold` longer for
     a provider whose last word trails it; or, where the profile has an
     `early_grace`, at Hear's own call: the speech detector heard the speech
-    end, the provider predicted it, and the grace has passed since the later of
-    the two. Words the provider still sends for that turn are dropped.
+    end, the provider predicted it (`EagerEnd`), and either:
+    - for a provider with `SttCaps::on_demand_flush` (Voxtral 3.1), Hear
+      immediately sends `SttInput::Flush` once both `SpeechEnd` and `EagerEnd`
+      are present, and closes the turn as soon as `SttEvent::Flushed` arrives
+      (collecting all trailing `Final`s with zero dropped words; `Resumed` or
+      new speech cancels the flush, and `early_grace` remains the fallback
+      timeout if `Flushed` does not arrive); or
+    - otherwise, `early_grace` has passed since the later of the two. Words
+      the provider still sends for that turn are dropped.
   - For a provider that **doesn't end turns** (a batch one), the speech
     detector cuts each utterance: its audio, pre-roll included, goes with an
     end of turn, and the answers come back in order.

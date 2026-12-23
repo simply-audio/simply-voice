@@ -310,7 +310,7 @@ impl<S: Clone + Eq + Send + 'static> Driver<S> {
                     self.backlog_samples -= n;
                     self.stats.backlog_dropped.fetch_add(n.div_ceil(frame) as u64, Ordering::Relaxed);
                 }
-                Some(SttInput::EndOfTurn) => {}
+                Some(SttInput::EndOfTurn | SttInput::Flush) => {}
                 None => break,
             }
         }

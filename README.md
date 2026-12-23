@@ -43,7 +43,7 @@ simply-voice ├─ StreamingTts ─── open(cfg) → (format, text in, audio
 * **`VoxtralRealtimeStt`** (feature `voxtral`) keeps one WebSocket to Mistral's realtime transcription open (`voxtral-mini-transcribe-realtime-3-1` by default), with its turn detection:
   * Mistral's "Aggressive" values by default (a turn can end 300 ms into a pause, 2.5 s at most), set with `with_turn_detection(VoxtralTurnDetection)`.
   * A 240 ms streaming delay (`with_streaming_delay`).
-  * On `turn.end` or `SttInput::EndOfTurn`, sends `input_audio.flush_now` and closes the turn as soon as `transcription.flush_done` arrives (with `end_hold` as a safety cap).
+  * On `turn.end`, sends `input_audio.flush_now` and closes the turn as soon as `transcription.flush_done` arrives (with `end_hold` as a safety cap). `SttInput::EndOfTurn` is ignored so local VAD does not override semantic turn ends; `SttInput::Flush` sends `input_audio.flush_now` and emits `SttEvent::Flushed` (`caps().on_demand_flush == true`).
   * `StreamingSttConfig` (or provider builders) sets `languages` (1 to pin a language, 2–5 for candidate language forcing) and `context_bias` (terms/names to help spelling).
   * A dropped connection reconnects on its own. The audio sent meanwhile is kept, and an open turn ends with `TurnEnd::ConnectionLost`.
   * `VoxtralProvider::realtime_stt()` makes one with the provider's key, server and model.

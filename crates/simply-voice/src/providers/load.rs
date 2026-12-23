@@ -64,10 +64,10 @@ pub const KYUTAI_EOT_CONSECUTIVE: &str = "KYUTAI_EOT_CONSECUTIVE";
 pub const POCKET_TTS_VOICE: &str = "POCKET_TTS_VOICE";
 
 /// Safety cap for how long hosted Voxtral's realtime transcription holds a
-/// turn open after `turn.end` (or `EndOfTurn`) while waiting for
-/// `transcription.flush_done` in response to `input_audio.flush_now`. On
-/// Voxtral 3.1 finalization typically arrives in ~200 ms; this cap ensures a
-/// server that does not emit `flush_done` still closes the turn promptly.
+/// turn open after `turn.end` while waiting for `transcription.flush_done` in
+/// response to `input_audio.flush_now`. On Voxtral 3.1 finalization typically
+/// arrives in ~200 ms; this cap ensures a server that does not emit
+/// `flush_done` still closes the turn promptly.
 pub const VOXTRAL_END_HOLD: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A provider id and whether this build has it.

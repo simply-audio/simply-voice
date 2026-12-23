@@ -167,7 +167,7 @@ async fn no_frame_is_lost_across_a_reopen() {
     let got: Vec<Frame> = std::iter::from_fn(|| second.inputs.try_recv().ok())
         .filter_map(|i| match i {
             SttInput::Audio(c) => Some(crate::audio::pcm16_samples(&c.data)),
-            SttInput::EndOfTurn => None,
+            SttInput::EndOfTurn | SttInput::Flush => None,
         })
         .collect();
     assert!(got.len() >= heard.len(), "{} frames", got.len());
@@ -311,7 +311,7 @@ mod policy {
     }
 
     fn voxtral() -> Listener<u64> {
-        let caps = SttCaps { ends_turns: true, eager_end: true, sample_rate: RATE };
+        let caps = SttCaps { ends_turns: true, eager_end: true, on_demand_flush: false, sample_rate: RATE };
         let cfg = HearConfig { policy: Policy::HandsFree, echo: EchoPolicy::None, ..HearConfig::default() };
         Listener::new(&cfg, caps, VOXTRAL, Box::new(ScriptedDetector::new(Duration::from_millis(300))))
     }
@@ -343,7 +343,7 @@ mod policy {
     #[test]
     fn the_hold_is_measured_in_audio_fed() {
         let t0 = Instant::now();
-        let caps = SttCaps { ends_turns: true, eager_end: false, sample_rate: RATE };
+        let caps = SttCaps { ends_turns: true, eager_end: false, on_demand_flush: false, sample_rate: RATE };
         let cfg = HearConfig { policy: Policy::HandsFree, barge_in: vec![], ..HearConfig::default() };
         let mut l: Listener<u64> = Listener::new(&cfg, caps, KYUTAI, Box::new(ScriptedDetector::new(Duration::from_secs(5))));
         l.on_audio(&loud(RATE), &[], t0, false);
@@ -365,7 +365,7 @@ mod policy {
     #[test]
     fn closing_the_gate_interrupts_what_is_owed() {
         let t0 = Instant::now();
-        let caps = SttCaps { ends_turns: false, eager_end: false, sample_rate: RATE };
+        let caps = SttCaps { ends_turns: false, eager_end: false, on_demand_flush: false, sample_rate: RATE };
         let cfg = HearConfig { policy: Policy::HandsFree, ..HearConfig::default() };
         let mut l: Listener<u64> = Listener::new(&cfg, caps, BATCH, Box::new(ScriptedDetector::new(Duration::from_millis(100))));
         // One utterance owed by the provider, a second being heard.
@@ -379,5 +379,86 @@ mod policy {
         l.on_event(SttEvent::Final("echo".into()), ms(t0, 300), true);
         assert_eq!(outs(l.on_event(SttEvent::TurnEnded { reason: TurnEnd::Requested }, ms(t0, 300), true)), []);
         assert!(l.idle());
+    }
+
+    fn has_flush<S>(steps: &[Step<S>]) -> bool {
+        steps.iter().any(|s| matches!(s, Step::Stt(SttInput::Flush)))
+    }
+
+    /// Hands-free eager end + local VAD speech end on an `on_demand_flush`
+    /// provider sends `SttInput::Flush`, receives trailing `Final` +
+    /// `SttEvent::Flushed`, and closes the turn immediately without waiting
+    /// for `early_grace` or dropping trailing words. `Resumed` cancels the
+    /// flush.
+    #[test]
+    fn hands_free_eager_end_and_speech_end_flush_immediately_and_resumed_cancels() {
+        let t0 = Instant::now();
+        let caps = SttCaps { ends_turns: true, eager_end: true, on_demand_flush: true, sample_rate: RATE };
+        let cfg = HearConfig { policy: Policy::HandsFree, echo: EchoPolicy::None, ..HearConfig::default() };
+        let mut l: Listener<u64> =
+            Listener::new(&cfg, caps, VOXTRAL, Box::new(ScriptedDetector::new(Duration::from_millis(300))));
+
+        // Turn 1: SpeechEnd then EagerEnd -> Flush sent -> trailing Final + Flushed -> Utterance immediately.
+        l.on_event(SttEvent::SpeechStarted, t0, false);
+        l.on_audio(&loud(RATE), &[7], t0, false);
+        l.on_event(SttEvent::Final("Run the".into()), ms(t0, 10), false);
+        // Local VAD SpeechEnd at 300 ms (no EagerEnd yet -> no Flush yet).
+        let s1 = l.on_audio(&quiet(RATE), &[], ms(t0, 300), false);
+        assert!(!has_flush(&s1));
+        // EagerEnd arrives at 320 ms -> Flush is emitted immediately.
+        let s2 = l.on_event(SttEvent::EagerEnd, ms(t0, 320), false);
+        assert!(has_flush(&s2), "Flush sent once both speech_end and EagerEnd are present");
+        // Trailing words arrive before Flushed, then Flushed closes immediately (well before 250 ms early_grace).
+        l.on_event(SttEvent::Final(" tests.".into()), ms(t0, 350), false);
+        let s3 = l.on_event(SttEvent::Flushed, ms(t0, 360), false);
+        assert_eq!(outs(s3), [said("Run the tests.")]);
+        // Provider's later TurnEnded closes out the already-taken turn cleanly.
+        assert_eq!(outs(l.on_event(SttEvent::TurnEnded { reason: TurnEnd::Silence }, ms(t0, 500), false)), []);
+        assert!(l.idle());
+
+        // Turn 2: EagerEnd then SpeechEnd -> Flush sent -> Resumed cancels it, so late Flushed does not close.
+        let t1 = ms(t0, 1000);
+        l.on_event(SttEvent::SpeechStarted, t1, false);
+        l.on_audio(&loud(RATE), &[7], t1, false);
+        l.on_event(SttEvent::Final("Wait".into()), ms(t1, 10), false);
+        let s4 = l.on_event(SttEvent::EagerEnd, ms(t1, 20), false);
+        assert!(!has_flush(&s4), "no speech_end yet");
+        let s5 = l.on_audio(&quiet(RATE), &[], ms(t1, 320), false);
+        assert!(has_flush(&s5), "Flush sent on SpeechEnd after EagerEnd");
+        // Speaker resumes before Flushed arrives.
+        l.on_event(SttEvent::Resumed, ms(t1, 340), false);
+        assert_eq!(outs(l.on_event(SttEvent::Flushed, ms(t1, 350), false)), [], "cancelled by Resumed");
+        l.on_event(SttEvent::Final(" a second.".into()), ms(t1, 400), false);
+        let s6 = l.on_event(SttEvent::TurnEnded { reason: TurnEnd::Silence }, ms(t1, 600), false);
+        assert_eq!(outs(s6), [said("Wait a second.")]);
+        assert!(l.idle());
+    }
+
+    /// Hold-to-talk release on an `on_demand_flush` provider sends
+    /// `SttInput::Flush` and finishes the release immediately on
+    /// `SttEvent::Flushed` with trailing `Final`s intact.
+    #[test]
+    fn hold_to_talk_release_flushes_and_finishes_on_flushed() {
+        let t0 = Instant::now();
+        let caps = SttCaps { ends_turns: true, eager_end: true, on_demand_flush: true, sample_rate: RATE };
+        let cfg = HearConfig { policy: Policy::HoldToTalk, ..HearConfig::default() };
+        let mut l: Listener<u64> =
+            Listener::new(&cfg, caps, VOXTRAL, Box::new(ScriptedDetector::new(Duration::from_millis(300))));
+
+        l.on_press(t0);
+        // Hold >= min_hold (250 ms = 13 frames of 20 ms).
+        for i in 0..15 {
+            l.on_audio(&loud(RATE), &[], ms(t0, 20 * i), false);
+        }
+        l.on_event(SttEvent::SpeechStarted, ms(t0, 40), false);
+        l.on_event(SttEvent::Final("Hello".into()), ms(t0, 100), false);
+
+        let rel = l.on_release(ms(t0, 300));
+        assert!(has_flush(&rel), "release sends SttInput::Flush on on_demand_flush provider");
+
+        // Trailing words arrive, then Flushed finishes the utterance immediately.
+        l.on_event(SttEvent::Final(" world.".into()), ms(t0, 350), false);
+        let done = l.on_event(SttEvent::Flushed, ms(t0, 360), false);
+        assert_eq!(outs(done), [said("Hello world.")]);
     }
 }

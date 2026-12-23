@@ -19,6 +19,7 @@ const CHANNEL: usize = 256;
 pub enum SttGot {
     Audio(Vec<i16>),
     EndOfTurn,
+    Flush,
     /// The caller dropped its input sender.
     Closed,
 }
@@ -93,7 +94,12 @@ impl ScriptedStt {
     fn new(script: Script, ends_turns: bool, sessions: Option<mpsc::UnboundedSender<ScriptedSession>>) -> Self {
         Self {
             script,
-            caps: SttCaps { ends_turns, eager_end: false, sample_rate: crate::audio::SAMPLE_RATE },
+            caps: SttCaps {
+                ends_turns,
+                eager_end: false,
+                on_demand_flush: false,
+                sample_rate: crate::audio::SAMPLE_RATE,
+            },
             opens: Mutex::new(0),
             fail_opens: Mutex::new(0),
             configs: Mutex::new(Vec::new()),
@@ -106,6 +112,12 @@ impl ScriptedStt {
     /// `Resumed`; a manual provider only declares it.
     pub fn eager(mut self) -> Self {
         self.caps.eager_end = true;
+        self
+    }
+
+    /// Declare `on_demand_flush` (`SttInput::Flush` → `SttEvent::Flushed`).
+    pub fn on_demand_flush(mut self) -> Self {
+        self.caps.on_demand_flush = true;
         self
     }
 
@@ -205,6 +217,7 @@ fn record(input: &SttInput) -> SttGot {
     match input {
         SttInput::Audio(chunk) => SttGot::Audio(pcm16_samples(&chunk.data)),
         SttInput::EndOfTurn => SttGot::EndOfTurn,
+        SttInput::Flush => SttGot::Flush,
     }
 }
 
@@ -228,7 +241,7 @@ impl Run {
         while let Some(input) = inputs.recv().await {
             self.got.lock().unwrap().push(record(&input));
             let SttInput::Audio(chunk) = input else {
-                if matches!(self.script, Script::Batch) {
+                if matches!(input, SttInput::EndOfTurn) && matches!(self.script, Script::Batch) {
                     if !batch.is_empty() {
                         self.send(SttEvent::Final(batch.join(" "))).await;
                         batch.clear();

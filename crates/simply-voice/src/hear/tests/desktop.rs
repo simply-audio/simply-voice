@@ -241,7 +241,7 @@ async fn hands_free_with_a_batch_provider_is_cut_by_the_energy_detector() {
 #[test]
 fn kyutai_gets_its_measured_timing_and_the_others_none() {
     use crate::SttCaps;
-    let caps = |ends_turns| SttCaps { ends_turns, eager_end: false, sample_rate: RATE };
+    let caps = |ends_turns| SttCaps { ends_turns, eager_end: false, on_demand_flush: false, sample_rate: RATE };
     let k = profile("kyutai", caps(true));
     assert_eq!((k.hold, k.flush), (Duration::from_millis(500), Duration::from_millis(1000)));
     assert!(k.session_per_utterance);

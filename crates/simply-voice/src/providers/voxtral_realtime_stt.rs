@@ -24,10 +24,9 @@
 //! [`SttEvent::TurnEnded`] ([`TurnEnd::Silence`] or [`TurnEnd::Timeout`]).
 //! Text that arrives with no turn open (late beyond the hold) is a turn of
 //! its own, with no `SpeechStarted`, ended one hold later.
-//! [`SttInput::EndOfTurn`] sends `input_audio.flush_now` and holds until
-//! `transcription.flush_done` (or `end_hold`), then emits
-//! [`SttEvent::TurnEnded`] with [`TurnEnd::Requested`] (keeping an already
-//! held turn's reason).
+//! [`SttInput::EndOfTurn`] is ignored: semantic turn detection owns turn ends.
+//! [`SttInput::Flush`] sends `input_audio.flush_now` without ending the turn,
+//! and emits [`SttEvent::Flushed`] when `transcription.flush_done` arrives.
 //!
 //! **Reconnect.** A dropped connection (a close, an I/O error, an unexpected
 //! `transcription.done`) is replaced in the background, with backoff; audio
@@ -256,7 +255,12 @@ impl VoxtralRealtimeStt {
 #[async_trait]
 impl StreamingStt for VoxtralRealtimeStt {
     fn caps(&self) -> SttCaps {
-        SttCaps { ends_turns: true, eager_end: true, sample_rate: crate::audio::SAMPLE_RATE }
+        SttCaps {
+            ends_turns: true,
+            eager_end: true,
+            on_demand_flush: true,
+            sample_rate: crate::audio::SAMPLE_RATE,
+        }
     }
 
     async fn open(&self, cfg: StreamingSttConfig) -> Result<SttSession> {
@@ -308,6 +312,7 @@ impl StreamingStt for VoxtralRealtimeStt {
             backlog_cap: (self.backlog.as_secs_f64() * cfg.sample_rate as f64 * 2.0) as usize,
             turn: Turn::Idle,
             hold: self.end_hold.unwrap_or(Duration::from_millis(delay_ms)),
+            caller_flushes: 0,
             events: ev_tx,
             gone: false,
             finishing: false,
@@ -397,6 +402,8 @@ struct Worker {
     backlog_cap: usize,
     turn: Turn,
     hold: Duration,
+    /// In-flight caller [`SttInput::Flush`] requests awaiting `transcription.flush_done`.
+    caller_flushes: usize,
     events: mpsc::Sender<SttEvent>,
     /// The event receiver was dropped.
     gone: bool,
@@ -418,7 +425,8 @@ impl Worker {
                 }
                 inp = input.recv() => match inp {
                     Some(SttInput::Audio(chunk)) => self.on_audio(chunk.data).await,
-                    Some(SttInput::EndOfTurn) => self.on_end_of_turn().await,
+                    Some(SttInput::EndOfTurn) => debug!("voxtral realtime STT: EndOfTurn ignored, the provider ends turns"),
+                    Some(SttInput::Flush) => self.on_flush().await,
                     None => break,
                 },
             }
@@ -509,6 +517,7 @@ impl Worker {
     /// finishing.
     async fn lost(&mut self, reason: String) {
         self.active = None;
+        self.caller_flushes = 0;
         if self.finishing {
             debug!(%reason, "voxtral realtime STT: connection ended while finishing");
             return;
@@ -540,11 +549,13 @@ impl Worker {
         }
     }
 
-    async fn on_end_of_turn(&mut self) {
-        if !matches!(self.turn, Turn::Holding { .. }) {
-            self.turn = Turn::Holding { until: Instant::now() + self.hold, reason: TurnEnd::Requested };
+    async fn on_flush(&mut self) {
+        if let Some(ws) = self.active.as_mut() {
+            match ws.send(control("input_audio.flush_now")).await {
+                Ok(()) => self.caller_flushes += 1,
+                Err(e) => self.lost(format!("send failed: {e}")).await,
+            }
         }
-        self.send_flush_now().await;
     }
 
     async fn end_held_turn(&mut self) {
@@ -600,6 +611,10 @@ impl Worker {
             "transcription.flush_done" => {
                 if matches!(self.turn, Turn::Holding { .. }) {
                     self.end_held_turn().await;
+                }
+                if self.caller_flushes > 0 {
+                    self.caller_flushes -= 1;
+                    self.emit(SttEvent::Flushed).await;
                 }
             }
             "transcription.done" => {
@@ -916,31 +931,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn end_of_turn_sends_flush_now_and_ends_on_flush_done_or_hold() {
+    async fn end_of_turn_is_ignored_and_flush_emits_flushed() {
         let mut server = FakeServer::start().await;
-        let stt = VoxtralRealtimeStt::local(&server.url).with_end_hold(Duration::from_secs(30));
+        let stt = VoxtralRealtimeStt::local(&server.url);
+        assert!(stt.caps().on_demand_flush);
         let (tx, mut rx) = stt.open(StreamingSttConfig::default()).await.unwrap();
         let conn = server.next_conn().await;
 
-        // Open turn: EndOfTurn sends flush_now and ends with Requested on flush_done.
+        // EndOfTurn is ignored so local energy VAD never overrides semantic turn ends.
         send(&conn, json!({"type": "turn.start", "time_s": 0.0}));
         assert_eq!(next(&mut rx).await, SttEvent::SpeechStarted);
         tx.send(SttInput::EndOfTurn).await.unwrap();
-        wait_for(|| server.types(0).iter().filter(|t| *t == "input_audio.flush_now").count() == 1).await;
+        tx.send(audio(2)).await.unwrap();
+        wait_for(|| server.types(0).len() == 2).await;
+        assert_eq!(server.types(0), vec!["session.update", "input_audio.append"]);
+        assert!(rx.try_recv().is_err(), "no event for EndOfTurn");
+
+        // Flush sends input_audio.flush_now and emits Flushed without ending the turn.
+        tx.send(SttInput::Flush).await.unwrap();
+        wait_for(|| server.types(0).last().map(String::as_str) == Some("input_audio.flush_now")).await;
         send(&conn, json!({"type": "transcription.text.delta", "text": "hello"}));
         send(&conn, json!({"type": "transcription.flush_done"}));
         assert_eq!(next(&mut rx).await, SttEvent::Final("hello".into()));
-        assert_eq!(next(&mut rx).await, SttEvent::TurnEnded { reason: TurnEnd::Requested });
-
-        // Already holding from turn.end: EndOfTurn keeps the provider's reason.
-        send(&conn, json!({"type": "turn.start", "time_s": 1.0}));
-        assert_eq!(next(&mut rx).await, SttEvent::SpeechStarted);
-        send(&conn, json!({"type": "turn.end", "time_s": 2.0, "end_reason": "timeout"}));
-        wait_for(|| server.types(0).iter().filter(|t| *t == "input_audio.flush_now").count() == 2).await;
-        tx.send(SttInput::EndOfTurn).await.unwrap();
-        wait_for(|| server.types(0).iter().filter(|t| *t == "input_audio.flush_now").count() == 3).await;
-        send(&conn, json!({"type": "transcription.flush_done"}));
-        assert_eq!(next(&mut rx).await, SttEvent::TurnEnded { reason: TurnEnd::Timeout });
+        assert_eq!(next(&mut rx).await, SttEvent::Flushed);
     }
 
     #[tokio::test]

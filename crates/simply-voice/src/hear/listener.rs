@@ -119,6 +119,7 @@ pub(crate) struct Listener<S> {
     /// A fresh session per hold.
     per_hold: bool,
     ends_turns: bool,
+    on_demand_flush: bool,
     profile: SttProfile,
     rate: u32,
     timing: Timing,
@@ -147,6 +148,9 @@ pub(crate) struct Listener<S> {
     /// The provider predicted the open turn's end, and the speaker hasn't
     /// gone on since.
     eager: Option<Instant>,
+    /// Sent [`SttInput::Flush`] after both `speech_end` and `EagerEnd`;
+    /// waiting for [`SttEvent::Flushed`] to close the turn immediately.
+    eager_flushing: bool,
     /// Hear ended the provider's open turn itself: its words until its
     /// `TurnEnded` are the closed turn's, and dropped.
     closed_early: bool,
@@ -179,6 +183,7 @@ impl<S: Clone + Eq> Listener<S> {
             hold_mode,
             per_hold: hold_mode && profile.session_per_utterance,
             ends_turns: caps.ends_turns,
+            on_demand_flush: caps.on_demand_flush,
             profile,
             rate: caps.sample_rate,
             timing: cfg.timing,
@@ -194,6 +199,7 @@ impl<S: Clone + Eq> Listener<S> {
             open: false,
             transcribing: false,
             eager: None,
+            eager_flushing: false,
             closed_early: false,
             late: String::new(),
             muted: false,
@@ -428,6 +434,9 @@ impl<S: Clone + Eq> Listener<S> {
                 // A kept session heard the tap: its answer must not join the
                 // next hold.
                 out.push(Step::Stt(SttInput::EndOfTurn));
+                if self.on_demand_flush && wait == Wait::Provider {
+                    out.push(Step::Stt(SttInput::Flush));
+                }
                 self.releases.push_back(release(Text::default(), false));
             }
             out.push(Step::Out(HearEvent::Discarded(why)));
@@ -439,6 +448,9 @@ impl<S: Clone + Eq> Listener<S> {
             self.send_audio(&flush, &mut out);
         }
         out.push(Step::Stt(SttInput::EndOfTurn));
+        if self.on_demand_flush && wait == Wait::Provider {
+            out.push(Step::Stt(SttInput::Flush));
+        }
         if self.per_hold {
             out.push(Step::Close);
         }
@@ -497,6 +509,7 @@ impl<S: Clone + Eq> Listener<S> {
         self.open = false;
         self.transcribing = false;
         self.eager = None;
+        self.eager_flushing = false;
         for p in std::mem::take(&mut self.pending) {
             if !p.dropped {
                 let text = std::mem::take(&mut self.text).shown();
@@ -542,6 +555,7 @@ impl<S: Clone + Eq> Listener<S> {
         self.talking_since = None;
         self.speech_end = None;
         self.eager = None;
+        self.eager_flushing = false;
         self.transcribing = false;
         self.barged = false;
         self.detector.reset();
@@ -592,6 +606,7 @@ impl<S: Clone + Eq> Listener<S> {
                         self.transcribing = true;
                         out.push(Step::Out(HearEvent::Transcribing));
                     }
+                    self.maybe_eager_flush(out);
                     return;
                 }
                 tracing::debug!(samples = samples.len(), "speech ended, transcribing");
@@ -645,10 +660,31 @@ impl<S: Clone + Eq> Listener<S> {
         Some(self.speech_end?.max(self.eager?) + grace)
     }
 
+    /// If the provider supports on-demand flush and both local speech end and
+    /// `EagerEnd` have fired on an open turn, flush once so final words arrive
+    /// without waiting for `early_grace`.
+    fn maybe_eager_flush(&mut self, out: &mut Vec<Step<S>>) {
+        if self.on_demand_flush
+            && self.ends_turns
+            && self.open
+            && self.listening
+            && !self.closed_early
+            && !self.speaking
+            && !self.muted
+            && !self.eager_flushing
+            && self.speech_end.is_some()
+            && self.eager.is_some()
+        {
+            self.eager_flushing = true;
+            out.push(Step::Stt(SttInput::Flush));
+        }
+    }
+
     /// The speaker went on after Hear ended the provider's turn: what the
     /// provider says next is the next turn.
     fn went_on(&mut self) {
         self.eager = None;
+        self.eager_flushing = false;
         if std::mem::take(&mut self.closed_early) {
             self.drop_late();
         }
@@ -684,6 +720,7 @@ impl<S: Clone + Eq> Listener<S> {
                 self.open = false;
                 self.muted = false;
                 self.eager = None;
+                self.eager_flushing = false;
             }
             SttEvent::Error(e) => tracing::warn!(error = %e, "STT session error"),
             _ => {}
@@ -718,22 +755,34 @@ impl<S: Clone + Eq> Listener<S> {
                 tracing::debug!("STT: the provider predicts the turn's end");
                 if self.open && !self.closed_early {
                     self.eager.get_or_insert(now);
+                    self.maybe_eager_flush(out);
                 }
             }
             SttEvent::Resumed => {
                 tracing::debug!("STT: the provider hears the speaker go on");
                 self.went_on();
             }
+            SttEvent::Flushed => {
+                if self.eager_flushing {
+                    self.eager_flushing = false;
+                    if !self.closed_early && !self.text.is_empty() {
+                        self.end_turn(TurnEnd::Requested, now, out);
+                        self.closed_early = true;
+                    }
+                }
+            }
             SttEvent::TurnEnded { .. } if self.closed_early => {
                 // Hear ended this turn already.
                 self.open = false;
                 self.closed_early = false;
                 self.eager = None;
+                self.eager_flushing = false;
                 self.drop_late();
             }
             SttEvent::TurnEnded { reason } => {
                 self.open = false;
                 self.transcribing = false;
+                self.eager_flushing = false;
                 if !self.listening {
                     return;
                 }
@@ -782,6 +831,7 @@ impl<S: Clone + Eq> Listener<S> {
         self.listening = false;
         self.hold_until = None;
         self.eager = None;
+        self.eager_flushing = false;
         self.transcribing = false;
         // A speech still going on is the next turn's: it barged in already,
         // unless it isn't sustained yet.
@@ -843,8 +893,8 @@ impl<S: Clone + Eq> Listener<S> {
             let (hold, fed) = (self.samples(self.profile.hold) as u64, self.fed);
             if let Some(r) = self.releases.front_mut() {
                 r.text.absorb(&ev);
-                if let SttEvent::TurnEnded { .. } = ev {
-                    match r.wait {
+                match ev {
+                    SttEvent::TurnEnded { .. } => match r.wait {
                         Wait::Answer => {
                             let r = self.releases.pop_front().expect("checked");
                             Self::finish_release(r, now, out);
@@ -852,7 +902,12 @@ impl<S: Clone + Eq> Listener<S> {
                         _ => {
                             r.hold_until.get_or_insert(fed + hold);
                         }
+                    },
+                    SttEvent::Flushed if r.wait == Wait::Provider => {
+                        let r = self.releases.pop_front().expect("checked");
+                        Self::finish_release(r, now, out);
                     }
+                    _ => {}
                 }
                 self.settle_releases(now, out);
                 return;

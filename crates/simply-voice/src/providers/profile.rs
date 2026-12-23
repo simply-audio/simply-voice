@@ -102,7 +102,7 @@ mod tests {
     use super::*;
 
     fn caps(ends_turns: bool, eager_end: bool) -> SttCaps {
-        SttCaps { ends_turns, eager_end, sample_rate: 16_000 }
+        SttCaps { ends_turns, eager_end, on_demand_flush: false, sample_rate: 16_000 }
     }
 
     #[test]

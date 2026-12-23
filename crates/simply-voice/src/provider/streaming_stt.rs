@@ -58,6 +58,10 @@ pub enum SttInput {
     /// The caller's voice activity detector heard the end of a turn. Providers
     /// that end turns themselves may ignore it (see the module docs).
     EndOfTurn,
+    /// Ask the provider to flush pending text for audio sent so far without
+    /// ending the session. Providers with [`SttCaps::on_demand_flush`] emit
+    /// [`SttEvent::Flushed`] once all text up to this point has been sent.
+    Flush,
 }
 
 /// Why a turn ended.
@@ -95,6 +99,9 @@ pub enum SttEvent {
     EagerEnd,
     /// The speaker went on after an [`SttEvent::EagerEnd`].
     Resumed,
+    /// All text for audio sent before the caller's [`SttInput::Flush`] has
+    /// been emitted as [`SttEvent::Final`]s.
+    Flushed,
     /// The turn is over: its text is complete.
     TurnEnded { reason: TurnEnd },
     /// Something failed; the session goes on (a provider with a connection
@@ -110,6 +117,8 @@ pub struct SttCaps {
     pub ends_turns: bool,
     /// The provider sends [`SttEvent::EagerEnd`] and [`SttEvent::Resumed`].
     pub eager_end: bool,
+    /// The provider supports [`SttInput::Flush`] → [`SttEvent::Flushed`].
+    pub on_demand_flush: bool,
     /// The sample rate the provider prefers. [`StreamingSttConfig`] may
     /// declare another one where the provider accepts it.
     pub sample_rate: u32,
@@ -216,7 +225,7 @@ impl<P: SttProvider + ?Sized + 'static> BatchStreamingStt<P> {
 #[async_trait]
 impl<P: SttProvider + ?Sized + 'static> StreamingStt for BatchStreamingStt<P> {
     fn caps(&self) -> SttCaps {
-        SttCaps { ends_turns: false, eager_end: false, sample_rate: self.sample_rate }
+        SttCaps { ends_turns: false, eager_end: false, on_demand_flush: false, sample_rate: self.sample_rate }
     }
 
     async fn open(&self, cfg: StreamingSttConfig) -> Result<SttSession> {
@@ -281,6 +290,7 @@ async fn run_batch<P: SttProvider + ?Sized + 'static>(
             inp = input.recv(), if input_open => match inp {
                 Some(SttInput::Audio(chunk)) => audio.extend_from_slice(&chunk.data),
                 Some(SttInput::EndOfTurn) => queue.push_back((std::mem::take(&mut audio), TurnEnd::Requested)),
+                Some(SttInput::Flush) => {}
                 None => {
                     input_open = false;
                     if !audio.is_empty() {

@@ -213,7 +213,7 @@ impl GeminiRealtimeStt {
 #[async_trait]
 impl StreamingStt for GeminiRealtimeStt {
     fn caps(&self) -> SttCaps {
-        SttCaps { ends_turns: true, eager_end: false, sample_rate: crate::audio::SAMPLE_RATE }
+        SttCaps { ends_turns: true, eager_end: false, on_demand_flush: false, sample_rate: crate::audio::SAMPLE_RATE }
     }
 
     async fn open(&self, cfg: StreamingSttConfig) -> Result<SttSession> {
@@ -450,6 +450,7 @@ impl Worker {
                 inp = input.recv() => match inp {
                     Some(SttInput::Audio(chunk)) => self.on_audio(&chunk.data).await,
                     Some(SttInput::EndOfTurn) => self.on_end_of_turn().await,
+                    Some(SttInput::Flush) => {}
                     None => break,
                 },
             }
@@ -984,7 +985,7 @@ mod tests {
     async fn setup_comes_first_and_audio_goes_in_100_ms_messages() {
         let mut server = FakeServer::start().await;
         let stt = stt(&server).with_language_codes(["en-US"]).with_custom_vocabulary(["Lumina"]);
-        assert_eq!(stt.caps(), SttCaps { ends_turns: true, eager_end: false, sample_rate: 16_000 });
+        assert_eq!(stt.caps(), SttCaps { ends_turns: true, eager_end: false, on_demand_flush: false, sample_rate: 16_000 });
         let (tx, _rx) = stt.open(StreamingSttConfig::default()).await.unwrap();
         let _conn = server.next_conn().await;
         let setup = server.setups.lock().unwrap()[0].clone();
