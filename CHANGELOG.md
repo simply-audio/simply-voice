@@ -6,6 +6,27 @@ it is folded in here on landing.
 
 ## Unreleased
 
+#### Voxtral 3.1 models, on-demand flush, and Hear/Speak options · 2026-12-23 13:38 · vluwultk
+
+Hosted Voxtral now defaults to `voxtral-mini-transcribe-realtime-3-1` and
+`voxtral-mini-tts-3-1` (local vLLM stays on the open-weight models, streaming
+delay stays at 240 ms, and the default English voice stays Sheila,
+`voice_478`). `StreamingStt` gains provider-agnostic on-demand flush
+(`SttCaps::on_demand_flush`, `SttInput::Flush`, `SttEvent::Flushed`), wired
+to Voxtral 3.1's `input_audio.flush_now` / `transcription.flush_done` while
+keeping `SttInput::EndOfTurn` ignored so local energy VAD never overrides
+semantic turn ends. `Hear` uses `SttInput::Flush` both in hands-free mode
+(closing immediately on `SttEvent::Flushed` with zero dropped words once both
+`SpeechEnd` and `EagerEnd` fire, with `Resumed` cancelling and `early_grace`
+as fallback) and on hold-to-talk release (`Wait::Provider`). `HearConfig` /
+`StreamingSttConfig` pass `languages` (1–5) and `context_bias`;
+`SpeakOptions::tts`, `Speak::rebind_config`, and `StreamingTtsConfig` expose
+`language`, `voice_locale`, `expressiveness` (1.0–4.0), `phoneme_hints`, and
+`ref_audio` (voice cloning, capped at 30 s for WAV clips) on both realtime
+and REST Voxtral TTS. `SpokenText` strips inline TTS cues (`[pause]`,
+`[pause=long]`, `[laugh]`, `[sigh]`) cleanly by default instead of reading
+the tag name aloud, or preserves them intact when `preserve_cues` is enabled.
+
 #### Built with Rust 1.97.1 · 2026-12-23 12:59 · wrkrxmsq
 
 Nothing changes for you; the toolchain moves so agent-core can use current jj-lib.
