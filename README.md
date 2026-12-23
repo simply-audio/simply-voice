@@ -17,6 +17,7 @@ simply-voice ├─ StreamingTts ─── open(cfg) → (format, text in, audio
 
 * **Callers depend on the traits**, never on a provider.
 * **Streaming is a channel pair**: send audio or text in, receive transcriptions or audio chunks out.
+* **Two pipelines on top**, `hear` (audio and push-to-talk in, utterances and barge-in out) and `speak` (a model's text in, stoppable speech out), with provider loading by id: [docs/design/hear-and-speak.md](docs/design/hear-and-speak.md).
 
 ## Streaming speech out
 

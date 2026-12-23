@@ -1,0 +1,226 @@
+# Hear and Speak: the listening and speaking pipelines
+
+simply-voice's providers (`StreamingStt`, `StreamingTts`) stream text and
+audio. On top of them the library has two pipelines every voice host needs,
+written once so hosts don't each rebuild them:
+
+- **Hear** (`simply_voice::hear`): audio frames and push-to-talk presses in,
+  utterances and barge-in out.
+- **Speak** (`simply_voice::speak`): a model's streaming text in, stoppable
+  speech out.
+
+Both are voice only. They open no audio device (the host feeds frames and
+provides the output) and know nothing of agents: what an utterance means, and
+what a barge-in should stop, is the host's call. Around them sit the pieces
+they share: provider loading by id (`providers::load`), the per-provider
+timing table (`providers::profile`), spoken-text cleanup (`SpokenText`), and
+audio helpers (`audio`: `Frame`, `Framer`, `Resampler`, `Busy`; `vad`:
+`SpeechDetector`).
+
+```mermaid
+flowchart LR
+    Dev["host: mic frames, key presses"] --> In["input_channel"] --> Hear
+    Hear -->|"Utterance, BargeIn, …"| Host
+    Host -->|"text deltas, say"| Speak
+    Speak -->|samples| Sink["host's AudioSink"]
+    Speak -.->|"speaking()"| Gate["EchoGate"] -.-> Hear
+```
+
+## Hear
+
+A host feeds one input channel (`input_channel()`, 256 inputs) with
+`HearInput`s in the order they happened: `Audio { frame, speakers }`, a 20 ms
+frame of mono PCM16 at the STT provider's rate with who was loud in it, and
+`Press` / `Release` of the push-to-talk key. `InputTx::offer` never blocks, so
+an audio device callback can call it; a full queue drops the input and counts
+it. `Hear::spawn(config, stt, profile, gate, input)` runs one task over that
+channel and the provider, and sends `HearEvent`s on an unbounded channel.
+
+**Hearing never stops.** The task only moves audio and events between
+channels and never waits on whoever reads its events. Transcription runs
+inside the provider's session, beside the intake, so speech heard while one
+turn is being transcribed is kept for the next.
+
+### Turn policies
+
+`Policy` says who decides when an utterance starts and ends.
+
+- **Hold-to-talk** (the default): a press starts listening and the release
+  ends it. Frames go to the provider while the key is held, with 300 ms of
+  audio from just before the press. The release sends the provider's flush
+  silence and an end of turn, and the whole hold is one `Utterance`. A hold
+  under 250 ms is `Discard::ShortTap`. Where the profile says so, every hold
+  gets a fresh session that the release closes and drains (within 10 s); other
+  providers keep one session open.
+- **Hands-free**: one session hears everything.
+  - A provider that **ends turns itself** gets every audible frame, plus
+    silence while a turn may be open and for the profile's `silence_tail`
+    after the last audible frame, because it measures silence in what it
+    hears. Its turn ends at the provider's end of turn, held `hold` longer for
+    a provider whose last word trails it; or, where the profile has an
+    `early_grace`, at Hear's own call: the speech detector heard the speech
+    end, the provider predicted it, and the grace has passed since the later of
+    the two. Words the provider still sends for that turn are dropped.
+  - For a provider that **doesn't end turns** (a batch one), the speech
+    detector cuts each utterance: its audio, pre-roll included, goes with an
+    end of turn, and the answers come back in order.
+  - Should the frames stop altogether, a timer counts the time as silence
+    after 100 ms.
+
+Every `Listening` is closed by exactly one `Utterance` or `Discarded`
+(`ShortTap`, `NoAudio`, `Empty`, `Interrupted`, `Failed`). The other events
+are `Partial` (the utterance so far), `BargeIn`, `Transcribing`,
+`SttReopened` and `SttSwapped`.
+
+### Barge-in
+
+`BargeIn` says someone is talking to the host now, so it can stop its own
+speech. It fires at most once per turn, on the `BargeInTrigger`s the host
+chose: `Press` (the default), `SustainedSpeech(d)` (the detector heard one
+speech go on that long; it costs no network, so it usually comes first), or
+`Words` (the turn's first real word: a filler such as "mhm" is not one).
+
+### The echo gate
+
+With `EchoPolicy::WhileBusy` (the default), the `EchoGate` closes while any of
+its `Busy` sources holds: the host's speech playing (Speak's `speaking()`),
+an agent acting on the screen, anything the host adds. While it is closed in
+hands-free mode the provider hears zeros, so its clock keeps running; no
+events go out; and an utterance in progress becomes `Discard::Interrupted`.
+Hold-to-talk is never gated, except that audio from before a press is not sent
+while the gate is closed. A host with echo cancellation of its own uses
+`EchoPolicy::None`.
+
+### The provider's session
+
+A session that closes ends the turns it owed with what was heard, and is
+opened again after 1 s at first, doubling up to 30 s between failed attempts.
+Up to 10 s of audio meant for it meanwhile is kept and sent to the new session
+first. A hold whose session closed is `Discard::Failed`. `Hear::swap_stt`
+hands Hear another provider, with its own profile: its session opens beside
+the current one and takes over once no turn is open or owed, so a turn is
+never split across two providers. `Hear::stats()` counts dropped inputs,
+frames sent, backlog dropped, utterances in flight and reopens.
+
+## Speak
+
+`Speak::open(tts, voice, sink, SpeakOptions)` opens one `StreamingTts`
+session in `voice` and keeps it for every utterance. A `SpeakHandle` (cheap to
+clone) says things:
+
+| Method | What it does |
+| -- | -- |
+| `text(delta)` | More of a reply, cleaned; each sentence goes to the TTS as soon as the whitespace after its end arrives. |
+| `flush()` | Speak the rest now (a tool call follows, or the text paused). The reply goes on, and its caps keep counting. |
+| `end_reply()` | The reply is complete; the next `text` starts a new one. |
+| `say(text)` | Speak a whole line after what is queued, cleaned like a reply but without its caps; resolves once heard or stopped, with how it went (`Spoken`). |
+| `queue(text)` | `say`'s ordering without waiting. |
+| `stop()` | Silence now: clear the sink, cancel the synthesis in flight, drop everything queued, end every waiting `say`. Never blocks; idempotent. |
+| `epoch()` | Bumped by every `stop`: a change tells a speaker it was cut off. |
+| `speaking()` | A `Busy` from the first audio queued until the sink is idle: what an echo gate must not hear. |
+| `on_first_audio(f)` | Called once when the first watched speech is synthesized, and once when it starts playing: for timing a turn. |
+
+- **Stop is immediate.** Under the lock the pump holds while it queues a
+  chunk, `stop` bumps the epoch, forgets every utterance and clears the sink,
+  so nothing of what was stopped reaches the sink after `stop()` returns. It
+  then cancels the TTS session's work and drops whatever arrives before the
+  provider confirms; the session stays open.
+- **The session** is reopened at the next sentence if it closes (the
+  utterances it owed are reported failed). `Speak::rebind` opens one with
+  another provider or voice, which takes over once the current one is quiet,
+  never mid-utterance.
+- **Audio out.** The audio is resampled to the sink's rate and queued on the
+  host's `AudioSink` (`rate`, `play`, `clear`, `is_idle`, and two defaulted
+  methods for hosts that need them: `more_coming`, `play_marked`). Every
+  method may be called under Speak's lock, so none may block. `Feed` is a
+  ready sink for a host that pulls audio a tick at a time (a call's mixer):
+  speech starts a track, a `FeedReader` padded with silence while more is
+  coming, ending when nothing more is coming. With
+  `SpeakOptions::last_utterance_wav`, each finished utterance is also written
+  as a WAV, for inspecting speech that measures fine but is not heard.
+
+## Spoken text
+
+A model writes for a screen; a voice can't say markdown. `SpokenText` turns
+the text into plain sentences, delta by delta as the model streams it
+(`stream()` gives a `SpokenStream`, one per reply), or a whole text at once
+(`clean`). Any split of a text into deltas gives the same spoken text as the
+whole.
+
+- **Dropped**: markdown markers (emphasis, headings, bullets, quotes, rules,
+  a link's target; its text is kept), fenced code and inline code spans of
+  more than one word (a one-word span is said without its backticks), JSON
+  objects, coordinate points such as `(512, 300)`, URLs, emoji,
+  `:shortcodes:` and `<…>` mentions.
+- **Changed**: a table row is read as its cells joined by commas; each line
+  becomes a sentence; the text ends with a sentence end.
+- **Options**: `urls_to_host` (say a URL as its host instead of dropping it),
+  `paths_to_file_names` (say `/Users/ann/report.pdf` as `report.pdf`), and
+  the caps `max_sentences` and `max_chars` (cut after the last sentence that
+  fits, or at a word with an ellipsis). The default drops URLs, keeps paths
+  and has no cap.
+- A construct can arrive in pieces, so the last unfinished word is held until
+  the whitespace after it arrives, and a bracket that may turn out to be a
+  point or JSON holds what follows until it closes.
+
+## Provider loading
+
+`providers::load_stt(id, keys)` returns the provider with its `SttProfile`;
+`load_tts(id, keys)` returns the provider, whose voice is chosen per session.
+`keys` is a lookup for named values (`Keys`, a `&dyn Fn(&str) ->
+Option<String>`): `providers::env` reads the process environment; a server
+can pass its own.
+
+| Provider | STT | TTS | Feature | Values read through `keys` |
+| -- | -- | -- | -- | -- |
+| `kyutai` | yes | | `kyutai` | `KYUTAI_REPO`, `KYUTAI_EOT_HORIZON`, `KYUTAI_EOT_THRESHOLD`, `KYUTAI_EOT_CONSECUTIVE`, all optional |
+| `whisper` | yes | | `whisper` | `WHISPER_MODEL` |
+| `voxtral` | yes | yes | `voxtral` | `VOXTRAL_BASE_URL` (a local server), else `MISTRAL_API_KEY` |
+| `gemini` | yes | yes | `gemini` | `GEMINI_API_KEY`, else `GOOGLE_API_KEY` |
+| `elevenlabs` | yes | yes | `elevenlabs` | `ELEVENLABS_API_KEY` |
+| `pocket-tts` | | yes | `pocket-tts` | `POCKET_TTS_VOICE`, optional |
+
+Each provider is behind its crate feature: `stt_ids()` and `tts_ids()` list
+the ones this build has, and an id the build left out is an error naming the
+feature that adds it. The local models (`kyutai`, `pocket-tts`, `whisper`)
+load their weights inside `load_*`, downloading them on first use, so call
+those from a blocking thread. The hosted ones only build a client; nothing
+touches the network until a session opens. A batch provider is wrapped as a
+streaming one (`BatchStreamingStt`).
+
+## The profile table
+
+`SttCaps` says what a provider can do; `SttProfile` is the timing Hear needs
+that the caps don't say, measured against each provider. `profile(id, caps)`
+is the one table: a row per provider whose timing differs from what its caps
+imply, and every other provider gets the row its caps choose. A change to a
+provider changes its module and at most its row, so no caller changes.
+
+| Row | Who gets it | Session per hold | Flush after release | Hold after its end of turn | Early grace | Silence tail |
+| -- | -- | -- | -- | -- | -- | -- |
+| `KYUTAI` | `kyutai` | yes | 1000 ms | 500 ms | none | 1 s |
+| `VOXTRAL` | `voxtral`, when it predicts turn ends | no | 0 | 0 | 250 ms | 1 s |
+| `ENDS_TURNS` | any other provider that ends turns | no | 0 | 0 | none | 1 s |
+| `BATCH` | a provider that doesn't end turns | no | 0 | 0 | none | 0 |
+
+Kyutai's text trails its audio by its 0.5 s ASR delay, so a release pushes
+the delay plus margin through it as silence, and a turn it ends is held for
+the last word, which otherwise came out as a turn of its own.
+
+## The speech detector
+
+`vad::SpeechDetector` is the seam for "is someone speaking": PCM16 frames in,
+speech start and end out, on a clock the caller passes, so a pipeline is
+tested on explicit instants. `VoiceActivityDetector`, an energy-based state
+machine, is the one implementation today; `default_detector(&DetectorConfig)`
+picks it unless the config pins another (`end_silence` 500 ms, `pre_roll`
+300 ms by default). Hear takes a detector factory
+(`Hear::spawn_with_detector`), so a host can bring its own.
+
+## Testing
+
+Feature `testing` has the fakes Hear's and Speak's own tests use, for hosts to
+reuse: synthetic PCM, a scripted STT, a fake TTS and a hand-driven one, a
+scripted detector, and a recording sink with a conformance check for a host's
+`AudioSink`. Every Hear and Speak test runs on them: no device, no model, no
+network.
