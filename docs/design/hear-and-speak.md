@@ -93,6 +93,10 @@ while the gate is closed. A host with echo cancellation of its own uses
 
 ### The provider's session
 
+`HearConfig::languages` (1 to pin a language, 2–5 for candidate language
+forcing) and `HearConfig::context_bias` (terms/names to help spelling) are
+forwarded into `StreamingSttConfig` on every open, reopen, and provider swap.
+
 A session that closes ends the turns it owed with what was heard, and is
 opened again after 1 s at first, doubling up to 30 s between failed attempts.
 Up to 10 s of audio meant for it meanwhile is kept and sent to the new session
@@ -105,8 +109,9 @@ frames sent, backlog dropped, utterances in flight and reopens.
 ## Speak
 
 `Speak::open(tts, voice, sink, SpeakOptions)` opens one `StreamingTts`
-session in `voice` and keeps it for every utterance. A `SpeakHandle` (cheap to
-clone) says things:
+session in `voice` (merged with `SpeakOptions::tts`: `language`,
+`voice_locale`, `expressiveness`, `phoneme_hints`, `ref_audio`) and keeps it
+for every utterance. A `SpeakHandle` (cheap to clone) says things:
 
 | Method | What it does |
 | -- | -- |
@@ -126,9 +131,11 @@ clone) says things:
   then cancels the TTS session's work and drops whatever arrives before the
   provider confirms; the session stays open.
 - **The session** is reopened at the next sentence if it closes (the
-  utterances it owed are reported failed). `Speak::rebind` opens one with
-  another provider or voice, which takes over once the current one is quiet,
-  never mid-utterance.
+  utterances it owed are reported failed), preserving its `StreamingTtsConfig`.
+  `Speak::rebind` opens one with another provider or voice (keeping the other
+  config fields), and `Speak::rebind_config` replaces the full
+  `StreamingTtsConfig`; both take over once the current one is quiet, never
+  mid-utterance.
 - **Audio out.** The audio is resampled to the sink's rate and queued on the
   host's `AudioSink` (`rate`, `play`, `clear`, `is_idle`, and two defaulted
   methods for hosts that need them: `more_coming`, `play_marked`). Every
@@ -151,14 +158,16 @@ whole.
   a link's target; its text is kept), fenced code and inline code spans of
   more than one word (a one-word span is said without its backticks), JSON
   objects, coordinate points such as `(512, 300)`, URLs, emoji,
-  `:shortcodes:` and `<…>` mentions.
+  `:shortcodes:`, `<…>` mentions, and inline TTS cues like `[pause]`,
+  `[pause=long]`, `[laugh]`, `[sigh]` (unless `preserve_cues` is set).
 - **Changed**: a table row is read as its cells joined by commas; each line
   becomes a sentence; the text ends with a sentence end.
 - **Options**: `urls_to_host` (say a URL as its host instead of dropping it),
-  `paths_to_file_names` (say `/Users/ann/report.pdf` as `report.pdf`), and
-  the caps `max_sentences` and `max_chars` (cut after the last sentence that
-  fits, or at a word with an ellipsis). The default drops URLs, keeps paths
-  and has no cap.
+  `paths_to_file_names` (say `/Users/ann/report.pdf` as `report.pdf`),
+  `preserve_cues` (keep inline TTS cues intact for providers that interpret
+  them, such as Voxtral 3.1), and the caps `max_sentences` and `max_chars`
+  (cut after the last sentence that fits, or at a word with an ellipsis). The
+  default drops URLs, strips cues, keeps paths and has no cap.
 - A construct can arrive in pieces, so the last unfinished word is held until
   the whitespace after it arrives, and a bracket that may turn out to be a
   point or JSON holds what follows until it closes.

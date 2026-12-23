@@ -22,13 +22,14 @@
 //! the sample type; a session whose samples don't look like float32 logs a
 //! warning.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use bytes::Bytes;
 use futures::FutureExt;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -37,7 +38,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
-use super::voxtral::{DEFAULT_BASE_URL, DEFAULT_TTS_MODEL, DEFAULT_VOICE};
+use super::voxtral::{VoxtralTtsOptions, DEFAULT_BASE_URL, DEFAULT_TTS_MODEL};
 use super::realtime_ws::{self, error_message, Ws};
 use crate::audio::{AudioChunk, AudioEncoding, AudioFormat};
 use crate::provider::streaming_tts::SESSION_CHANNEL;
@@ -75,6 +76,7 @@ pub struct VoxtralRealtimeTts {
     model: String,
     streaming_mode: VoxtralStreamingMode,
     handshake_timeout: Duration,
+    tts_options: VoxtralTtsOptions,
 }
 
 impl VoxtralRealtimeTts {
@@ -86,6 +88,7 @@ impl VoxtralRealtimeTts {
             model: DEFAULT_TTS_MODEL.to_string(),
             streaming_mode: VoxtralStreamingMode::default(),
             handshake_timeout: Duration::from_secs(10),
+            tts_options: VoxtralTtsOptions::default(),
         }
     }
 
@@ -116,6 +119,59 @@ impl VoxtralRealtimeTts {
         self
     }
 
+    /// Default base language code (e.g. `"en"`, `"fr"`, `"yue"`) for sessions
+    /// that don't set one in [`StreamingTtsConfig`].
+    pub fn with_language(mut self, language: impl Into<String>) -> Self {
+        self.tts_options.language = Some(language.into());
+        self
+    }
+
+    /// Default accent or locale code (e.g. `"en-GB"`, `"fr"`) for sessions
+    /// that don't set one in [`StreamingTtsConfig`].
+    pub fn with_voice_locale(mut self, locale: impl Into<String>) -> Self {
+        self.tts_options.voice_locale = Some(locale.into());
+        self
+    }
+
+    /// Default expressiveness / prosody strength (1.0–4.0 on Voxtral 3.1) for
+    /// sessions that don't set one in [`StreamingTtsConfig`].
+    pub fn with_expressiveness(mut self, expressiveness: f32) -> Self {
+        self.tts_options.expressiveness = Some(expressiveness);
+        self
+    }
+
+    /// Default word-to-IPA phoneme hints for sessions that don't set any in
+    /// [`StreamingTtsConfig`].
+    pub fn with_phoneme_hints(mut self, hints: BTreeMap<String, Vec<String>>) -> Self {
+        self.tts_options.phoneme_hints = hints;
+        self
+    }
+
+    /// Add a default word-to-IPA phoneme hint.
+    pub fn with_phoneme_hint(
+        mut self,
+        word: impl Into<String>,
+        phonemes: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.tts_options
+            .phoneme_hints
+            .insert(word.into(), phonemes.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Default reference audio clip for zero-shot voice cloning (up to 30 s
+    /// on Voxtral 3.1) for sessions that don't set one in
+    /// [`StreamingTtsConfig`].
+    pub fn with_ref_audio(mut self, audio: impl Into<Bytes>) -> Self {
+        self.tts_options.ref_audio = Some(audio.into());
+        self
+    }
+
+    pub(crate) fn with_tts_options(mut self, options: VoxtralTtsOptions) -> Self {
+        self.tts_options = options;
+        self
+    }
+
     fn url(&self) -> String {
         realtime_ws::ws_url(&self.base_url, &format!("/v1/audio/speech/realtime?model={}", self.model))
     }
@@ -124,16 +180,28 @@ impl VoxtralRealtimeTts {
 #[async_trait]
 impl StreamingTts for VoxtralRealtimeTts {
     async fn open(&self, cfg: StreamingTtsConfig) -> Result<TtsSession> {
-        let voice = if cfg.voice.is_empty() { DEFAULT_VOICE } else { cfg.voice.as_str() };
-        let session = json!({
-            "voice": voice,
-            "streaming_mode": self.streaming_mode.as_str(),
-            "response_format": "pcm",
-        });
+        let effective = VoxtralTtsOptions {
+            language: cfg.language.or_else(|| self.tts_options.language.clone()),
+            voice_locale: cfg.voice_locale.or_else(|| self.tts_options.voice_locale.clone()),
+            expressiveness: cfg.expressiveness.or(self.tts_options.expressiveness),
+            phoneme_hints: if !cfg.phoneme_hints.is_empty() {
+                cfg.phoneme_hints
+            } else {
+                self.tts_options.phoneme_hints.clone()
+            },
+            ref_audio: cfg.ref_audio.or_else(|| self.tts_options.ref_audio.clone()),
+        };
+        effective.validate(LABEL)?;
+
+        let mut session = serde_json::Map::new();
+        session.insert("streaming_mode".into(), json!(self.streaming_mode.as_str()));
+        session.insert("response_format".into(), json!("pcm"));
+        effective.apply_to_json(&mut session, &cfg.voice);
+
         let dial = Arc::new(Dial {
             url: self.url(),
             api_key: self.api_key.clone(),
-            update: json!({"type": "session.update", "session": session}).to_string(),
+            update: json!({"type": "session.update", "session": Value::Object(session)}).to_string(),
             timeout: self.handshake_timeout,
         });
         info!(url = %dial.url, "voxtral realtime TTS: opening session");
@@ -778,13 +846,85 @@ mod tests {
         assert!(tts.open(StreamingTtsConfig::default()).await.is_err());
     }
 
+    fn wav_header(sample_rate: u32, channels: u16, bits: u16, data_bytes: u32) -> Vec<u8> {
+        let byte_rate = sample_rate * channels as u32 * (bits as u32 / 8);
+        let block_align = channels * (bits / 8);
+        let mut buf = Vec::with_capacity(44);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36u32.saturating_add(data_bytes)).to_le_bytes());
+        buf.extend_from_slice(b"WAVE");
+        buf.extend_from_slice(b"fmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&channels.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&byte_rate.to_le_bytes());
+        buf.extend_from_slice(&block_align.to_le_bytes());
+        buf.extend_from_slice(&bits.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        buf
+    }
+
     #[tokio::test]
     async fn empty_voice_uses_fixed_english_default() {
         let server = FakeServer::start(vec![Mode::Echo]).await;
         let tts = VoxtralRealtimeTts::local(&server.url);
         let (_format, _tx, _rx) = tts.open(StreamingTtsConfig::default()).await.unwrap();
         let log = server.log.lock().unwrap();
-        assert_eq!(log[0].1["session"]["voice"], DEFAULT_VOICE);
+        assert_eq!(log[0].1["session"]["voice"], super::super::voxtral::DEFAULT_VOICE);
+    }
+
+    #[tokio::test]
+    async fn session_update_carries_3_1_options_and_validates_bounds() {
+        let server = FakeServer::start(vec![Mode::Echo]).await;
+        let tts = VoxtralRealtimeTts::local(&server.url)
+            .with_language("en")
+            .with_voice_locale("en-GB")
+            .with_expressiveness(2.5)
+            .with_phoneme_hint("Voxtral", ["v", "ɔ", "k", "s", "t", "r", "ə", "l"]);
+        let (_f, _tx, _rx) = tts.open(StreamingTtsConfig::new("voice_478")).await.unwrap();
+        {
+            let log = server.log.lock().unwrap();
+            let s = &log[0].1["session"];
+            assert_eq!(s["voice"], "voice_478");
+            assert_eq!(s["language"], "en");
+            assert_eq!(s["voice_locale"], "en-GB");
+            assert_eq!(s["expressiveness"].as_f64().unwrap() as f32, 2.5);
+            assert_eq!(s["phoneme_hints"]["Voxtral"], json!(["v", "ɔ", "k", "s", "t", "r", "ə", "l"]));
+            assert!(s.get("ref_audio").is_none());
+        }
+
+        // ref_audio omits voice and accepts <= 30 s WAV.
+        let clip_30s = wav_header(16_000, 1, 16, 16_000 * 2 * 30);
+        let cfg = StreamingTtsConfig::new("voice_478")
+            .with_language("fr")
+            .with_expressiveness(3.0)
+            .with_ref_audio(clip_30s.clone());
+        let (_f, _tx, _rx) = tts.open(cfg).await.unwrap();
+        {
+            let log = server.log.lock().unwrap();
+            let s = &log
+                .iter()
+                .find(|(_, m)| m["type"] == "session.update" && m["session"]["language"] == "fr")
+                .expect("fr session.update")
+                .1["session"];
+            assert!(s.get("voice").is_none(), "voice must be omitted when ref_audio is set");
+            assert_eq!(s["ref_audio"], STANDARD.encode(&clip_30s));
+            assert_eq!(s["language"], "fr");
+            assert_eq!(s["expressiveness"].as_f64().unwrap() as f32, 3.0);
+        }
+
+        // Expressiveness outside 1.0..=4.0 or NaN fails open.
+        for bad in [0.5, 4.1, f32::NAN, f32::INFINITY] {
+            let err = tts.open(StreamingTtsConfig::default().with_expressiveness(bad)).await.unwrap_err();
+            assert!(format!("{err:#}").contains("expressiveness"), "{err:#}");
+        }
+
+        // > 30 s WAV fails open with 30-second cap message.
+        let clip_31s = wav_header(16_000, 1, 16, 16_000 * 2 * 31);
+        let err = tts.open(StreamingTtsConfig::default().with_ref_audio(clip_31s)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("30-second"), "{err:#}");
     }
 
     #[test]
@@ -792,7 +932,7 @@ mod tests {
         let hosted = VoxtralRealtimeTts::new("k");
         assert_eq!(
             hosted.url(),
-            "wss://api.mistral.ai/v1/audio/speech/realtime?model=voxtral-mini-tts-3-0"
+            "wss://api.mistral.ai/v1/audio/speech/realtime?model=voxtral-mini-tts-3-1"
         );
         let local = VoxtralRealtimeTts::local("http://localhost:8000/").with_model("m");
         assert_eq!(local.url(), "ws://localhost:8000/v1/audio/speech/realtime?model=m");

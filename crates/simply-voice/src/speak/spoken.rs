@@ -21,7 +21,9 @@ use crate::provider::streaming_tts::SENTENCE_ENDS;
 /// - JSON objects (`{…}`, across lines too) and points such as `(512, 300)`
 ///   or `[x=100, y=900]`, with an `at` or `to` left dangling before one;
 /// - URLs, or each said as its host ([`SpokenText::urls_to_host`]);
-/// - emoji, `:shortcodes:`, and `<…>` mentions and custom emoji.
+/// - emoji, `:shortcodes:`, and `<…>` mentions and custom emoji;
+/// - inline TTS cues like `[pause]`, `[pause=long]`, `[laugh]`, `[sigh]`,
+///   unless [`SpokenText::preserve_cues`] is set.
 ///
 /// What changes: a file path may be said as its file name
 /// ([`SpokenText::paths_to_file_names`]); a table row is read as its cells,
@@ -46,6 +48,10 @@ pub struct SpokenText {
     /// Say a URL as its host (`https://www.example.com/a?b` as
     /// `example.com`) rather than not at all.
     pub urls_to_host: bool,
+    /// Preserve inline TTS cues such as `[pause]`, `[pause=long]`, `[laugh]`,
+    /// or `[sigh]` intact for providers that interpret them (e.g. Voxtral 3.1).
+    /// When `false` (the default), recognized cues are stripped cleanly.
+    pub preserve_cues: bool,
 }
 
 impl SpokenText {
@@ -152,6 +158,7 @@ struct Skip {
 struct Cleaner {
     paths: bool,
     hosts: bool,
+    preserve_cues: bool,
     /// Text not yet processed: the unfinished word, or a span still open.
     raw: String,
     code: Code,
@@ -178,6 +185,7 @@ impl Cleaner {
         Self {
             paths: opts.paths_to_file_names,
             hosts: opts.urls_to_host,
+            preserve_cues: opts.preserve_cues,
             raw: String::new(),
             code: Code::None,
             skip: None,
@@ -223,7 +231,12 @@ impl Cleaner {
 
     /// The state a text starts in, with the same options.
     fn fresh(&self) -> Self {
-        Self::new(&SpokenText { paths_to_file_names: self.paths, urls_to_host: self.hosts, ..SpokenText::default() })
+        Self::new(&SpokenText {
+            paths_to_file_names: self.paths,
+            urls_to_host: self.hosts,
+            preserve_cues: self.preserve_cues,
+            ..SpokenText::default()
+        })
     }
 
     fn process(&mut self, text: &str, out: &mut String) {
@@ -404,6 +417,17 @@ impl Cleaner {
                 if dropped_span(&ahead).is_some() {
                     self.skip = Some(Skip { open: c, close: closer(c), depth: 1 });
                     i += 1;
+                    continue;
+                }
+            }
+            if c == '[' {
+                if let Some(len) = cue_len(&chars[i..]) {
+                    if self.preserve_cues {
+                        for &ch in &chars[i..i + len] {
+                            self.say(ch, out);
+                        }
+                    }
+                    i += len;
                     continue;
                 }
             }
@@ -649,6 +673,30 @@ fn shortcode_len(chars: &[char]) -> Option<usize> {
         && name.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '+' | '-'))
         && name.iter().any(|c| c.is_ascii_lowercase());
     ok.then_some(end + 1)
+}
+
+/// The length of an inline TTS cue (`[tag]` or `[tag=value]`) at the start of
+/// `chars`. Not matched when followed by `(` (a markdown link `[text](url)`).
+fn cue_len(chars: &[char]) -> Option<usize> {
+    if chars.first() != Some(&'[') {
+        return None;
+    }
+    let end = chars.iter().skip(1).position(|&c| c == ']')? + 1;
+    if chars.get(end + 1) == Some(&'(') {
+        return None;
+    }
+    let inner = &chars[1..end];
+    if inner.is_empty() {
+        return None;
+    }
+    let (tag, val) = match inner.iter().position(|&c| c == '=') {
+        Some(eq) => (&inner[..eq], Some(&inner[eq + 1..])),
+        None => (inner, None),
+    };
+    let is_cue_char = |c: &char| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.');
+    let tag_ok = !tag.is_empty() && tag.iter().all(is_cue_char) && tag.iter().any(|c| c.is_ascii_lowercase());
+    let val_ok = val.is_none_or(|v| !v.is_empty() && v.iter().all(is_cue_char));
+    (tag_ok && val_ok).then_some(end + 1)
 }
 
 /// Pictographs, symbols and the joiners and selectors that build emoji.

@@ -28,6 +28,10 @@ pub struct SpeakOptions {
     /// Write each finished utterance here as a WAV file, as the sink got
     /// it, for inspecting speech that is not heard.
     pub last_utterance_wav: Option<PathBuf>,
+    /// Extra TTS session settings (language, accent, expressiveness, phoneme
+    /// hints, voice cloning reference audio). A non-empty `voice` passed to
+    /// [`Speak::open`] overrides `tts.voice`.
+    pub tts: StreamingTtsConfig,
 }
 
 /// How one [`SpeakHandle::say`] went.
@@ -108,13 +112,15 @@ struct State {
     says: HashMap<u64, SayRecord>,
     /// Given to every utterance queued while it is set.
     watch: Option<Arc<Watch>>,
+    /// The latest TTS session config, preserved across [`Speak::rebind`].
+    tts_cfg: StreamingTtsConfig,
 }
 
 /// What the handles ask of the pump, in order.
 enum Cmd {
     Sentence { id: u64, text: String },
     Cancel,
-    Rebind { tts: Arc<dyn StreamingTts>, voice: String, session: Option<TtsSession> },
+    Rebind { tts: Arc<dyn StreamingTts>, cfg: StreamingTtsConfig, session: Option<TtsSession> },
 }
 
 struct Shared {
@@ -221,8 +227,9 @@ pub struct Speak {
 }
 
 impl Speak {
-    /// Open a session on `tts` in `voice` (empty: the provider's default)
-    /// and start playing into `sink`. Fails when the session does not open.
+    /// Open a session on `tts` in `voice` (empty: keep `opts.tts.voice`, or
+    /// the provider's default when both are empty) and start playing into
+    /// `sink`. Fails when the session does not open.
     pub async fn open(
         tts: Arc<dyn StreamingTts>,
         voice: impl Into<String>,
@@ -230,7 +237,11 @@ impl Speak {
         opts: SpeakOptions,
     ) -> anyhow::Result<Self> {
         let voice = voice.into();
-        let session = tts.open(StreamingTtsConfig::new(voice.clone())).await?;
+        let mut cfg = opts.tts;
+        if !voice.is_empty() {
+            cfg.voice = voice;
+        }
+        let session = tts.open(cfg.clone()).await?;
         let (cmds, cmds_rx) = mpsc::unbounded_channel();
         let say_text = SpokenText { max_sentences: None, max_chars: None, ..opts.text.clone() };
         let state = State {
@@ -243,6 +254,7 @@ impl Speak {
             chunker: SentenceChunker::new(),
             says: HashMap::new(),
             watch: None,
+            tts_cfg: cfg.clone(),
         };
         let shared = Arc::new(Shared {
             state: Mutex::new(state),
@@ -256,7 +268,7 @@ impl Speak {
             shared: Arc::clone(&shared),
             cmds: cmds_rx,
             tts,
-            voice,
+            cfg,
             session: None,
             next: None,
             outbox: VecDeque::new(),
@@ -273,17 +285,28 @@ impl Speak {
         SpeakHandle { shared: Arc::clone(&self.shared) }
     }
 
-    /// Speak with `tts` in `voice` from now on. The new session opens now
-    /// and takes over once the current one is quiet, so nothing is cut off.
-    /// An error means it did not open: the next sentence spoken while quiet
-    /// opens it again, with the new provider and voice.
+    /// Speak with `tts` in `voice` from now on, preserving the other
+    /// [`StreamingTtsConfig`] settings. The new session opens now and takes
+    /// over once the current one is quiet, so nothing is cut off. An error
+    /// means it did not open: the next sentence spoken while quiet opens it
+    /// again, with the new provider and voice.
     pub async fn rebind(&self, tts: Arc<dyn StreamingTts>, voice: impl Into<String>) -> anyhow::Result<()> {
-        let voice = voice.into();
-        let (session, result) = match tts.open(StreamingTtsConfig::new(voice.clone())).await {
+        let mut cfg = self.shared.state().tts_cfg.clone();
+        cfg.voice = voice.into();
+        self.rebind_config(tts, cfg).await
+    }
+
+    /// Speak with `tts` and a full [`StreamingTtsConfig`] from now on
+    /// (updating voice, language, accent, expressiveness, phoneme hints, or
+    /// reference audio). The new session opens now and takes over once the
+    /// current one is quiet, so nothing is cut off.
+    pub async fn rebind_config(&self, tts: Arc<dyn StreamingTts>, cfg: StreamingTtsConfig) -> anyhow::Result<()> {
+        self.shared.state().tts_cfg = cfg.clone();
+        let (session, result) = match tts.open(cfg.clone()).await {
             Ok(session) => (Some(session), Ok(())),
             Err(e) => (None, Err(e)),
         };
-        let _ = self.shared.cmds.send(Cmd::Rebind { tts, voice, session });
+        let _ = self.shared.cmds.send(Cmd::Rebind { tts, cfg, session });
         result
     }
 }
@@ -505,10 +528,10 @@ struct Pump {
     shared: Arc<Shared>,
     cmds: mpsc::UnboundedReceiver<Cmd>,
     tts: Arc<dyn StreamingTts>,
-    voice: String,
+    cfg: StreamingTtsConfig,
     session: Option<Session>,
     /// A session for another binding, waiting for quiet.
-    next: Option<(Arc<dyn StreamingTts>, String, Option<TtsSession>)>,
+    next: Option<(Arc<dyn StreamingTts>, StreamingTtsConfig, Option<TtsSession>)>,
     /// Inputs for the session, with the utterance a text belongs to.
     outbox: VecDeque<(Option<u64>, TtsInput)>,
     wav_path: Option<PathBuf>,
@@ -558,7 +581,7 @@ impl Pump {
                 }
                 self.take_over_if_quiet(Some(id));
                 if self.session.is_none() {
-                    match self.tts.open(StreamingTtsConfig::new(self.voice.clone())).await {
+                    match self.tts.open(self.cfg.clone()).await {
                         Ok(session) => {
                             tracing::debug!("tts session reopened");
                             self.session = Some(self.session(session));
@@ -585,8 +608,8 @@ impl Pump {
                 }
                 self.take_over_if_quiet(None);
             }
-            Cmd::Rebind { tts, voice, session } => {
-                self.next = Some((tts, voice, session));
+            Cmd::Rebind { tts, cfg, session } => {
+                self.next = Some((tts, cfg, session));
                 self.take_over_if_quiet(None);
             }
         }
@@ -608,10 +631,10 @@ impl Pump {
             // The old session's stale events will never be read.
             st.cancels = 0;
         }
-        let Some((tts, voice, session)) = self.next.take() else { return };
-        tracing::debug!(voice, "tts session rebound");
+        let Some((tts, cfg, session)) = self.next.take() else { return };
+        tracing::debug!(voice = %cfg.voice, "tts session rebound");
         self.tts = tts;
-        self.voice = voice;
+        self.cfg = cfg;
         self.outbox.clear();
         self.wav.clear();
         self.session = session.map(|s| self.session(s));

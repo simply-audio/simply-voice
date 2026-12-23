@@ -103,6 +103,8 @@ impl SentenceTts for FakeTts {
 pub struct ManualTtsSession {
     /// The voice it was opened with.
     pub voice: String,
+    /// The full config it was opened with.
+    pub cfg: StreamingTtsConfig,
     pub inputs: mpsc::Receiver<TtsInput>,
     pub events: mpsc::Sender<TtsEvent>,
 }
@@ -148,7 +150,7 @@ impl StreamingTts for ManualTts {
         let (in_tx, in_rx) = mpsc::channel(CHANNEL);
         let (ev_tx, ev_rx) = mpsc::channel(CHANNEL);
         self.sessions
-            .send(ManualTtsSession { voice: cfg.voice, inputs: in_rx, events: ev_tx })
+            .send(ManualTtsSession { voice: cfg.voice.clone(), cfg, inputs: in_rx, events: ev_tx })
             .map_err(|_| anyhow::anyhow!("the test stopped taking sessions"))?;
         Ok((self.format, in_tx, ev_rx))
     }

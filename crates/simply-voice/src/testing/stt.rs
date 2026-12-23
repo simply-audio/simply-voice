@@ -67,6 +67,7 @@ pub struct ScriptedStt {
     caps: SttCaps,
     opens: Mutex<usize>,
     fail_opens: Mutex<usize>,
+    configs: Mutex<Vec<StreamingSttConfig>>,
     got: Arc<Mutex<Vec<SttGot>>>,
     sessions: Option<mpsc::UnboundedSender<ScriptedSession>>,
 }
@@ -95,6 +96,7 @@ impl ScriptedStt {
             caps: SttCaps { ends_turns, eager_end: false, sample_rate: crate::audio::SAMPLE_RATE },
             opens: Mutex::new(0),
             fail_opens: Mutex::new(0),
+            configs: Mutex::new(Vec::new()),
             got: Arc::default(),
             sessions,
         }
@@ -124,6 +126,11 @@ impl ScriptedStt {
         *self.opens.lock().unwrap()
     }
 
+    /// The [`StreamingSttConfig`] passed to each `open` call, in order.
+    pub fn configs(&self) -> Vec<StreamingSttConfig> {
+        self.configs.lock().unwrap().clone()
+    }
+
     /// What every session was sent, in order, sessions one after another.
     pub fn got(&self) -> Vec<SttGot> {
         self.got.lock().unwrap().clone()
@@ -150,6 +157,7 @@ impl StreamingStt for ScriptedStt {
 
     async fn open(&self, cfg: StreamingSttConfig) -> anyhow::Result<SttSession> {
         *self.opens.lock().unwrap() += 1;
+        self.configs.lock().unwrap().push(cfg.clone());
         {
             let mut fail = self.fail_opens.lock().unwrap();
             if *fail > 0 {

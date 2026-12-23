@@ -23,12 +23,20 @@ use crate::{SttEvent, SttInput, SttSession, StreamingStt, StreamingSttConfig};
 type Opening = Pin<Box<dyn Future<Output = anyhow::Result<SttSession>> + Send>>;
 type Swap = (Arc<dyn StreamingStt>, SttProfile);
 
+/// Build the session config for `stt` from `cfg`.
+fn stt_config(cfg: &HearConfig, rate: u32) -> StreamingSttConfig {
+    StreamingSttConfig::new(rate)
+        .with_languages(cfg.languages.iter().cloned())
+        .with_context_bias(cfg.context_bias.iter().cloned())
+}
+
 /// Open a session on `stt` after `wait`.
-fn open_after(stt: Arc<dyn StreamingStt>, wait: Duration) -> Opening {
+fn open_after(stt: Arc<dyn StreamingStt>, cfg: &HearConfig, wait: Duration) -> Opening {
+    let rate = stt.caps().sample_rate;
+    let stt_cfg = stt_config(cfg, rate);
     Box::pin(async move {
         tokio::time::sleep(wait).await;
-        let rate = stt.caps().sample_rate;
-        stt.open(StreamingSttConfig::new(rate)).await
+        stt.open(stt_cfg).await
     })
 }
 
@@ -87,7 +95,7 @@ impl<S: Clone + Eq + Send + 'static> Driver<S> {
         stats: Arc<Counters>,
     ) -> Self {
         let listener = Listener::new(&cfg, stt.caps(), profile, make());
-        let reopen = (!listener.per_hold()).then(|| open_after(Arc::clone(&stt), Duration::ZERO));
+        let reopen = (!listener.per_hold()).then(|| open_after(Arc::clone(&stt), &cfg, Duration::ZERO));
         Self {
             cfg,
             gate,
@@ -161,7 +169,7 @@ impl<S: Clone + Eq + Send + 'static> Driver<S> {
                     if self.cfg.policy == super::Policy::HoldToTalk && swap.1.session_per_utterance {
                         self.swap_ready = Some((swap, None));
                     } else {
-                        let opening = open_after(Arc::clone(&swap.0), Duration::ZERO);
+                        let opening = open_after(Arc::clone(&swap.0), &self.cfg, Duration::ZERO);
                         self.swap_opening = Some((swap, opening));
                     }
                     Vec::new()
@@ -194,7 +202,7 @@ impl<S: Clone + Eq + Send + 'static> Driver<S> {
         let steps = self.listener.on_lost(t);
         if !self.listener.per_hold() {
             tracing::warn!("STT session closed; reopening");
-            self.reopen = Some(open_after(Arc::clone(&self.stt), Duration::ZERO));
+            self.reopen = Some(open_after(Arc::clone(&self.stt), &self.cfg, Duration::ZERO));
             self.backoff = REOPEN_FIRST;
         } else {
             tracing::warn!("speech recognition session closed while the key was held");
@@ -223,7 +231,7 @@ impl<S: Clone + Eq + Send + 'static> Driver<S> {
             }
             Err(e) => {
                 tracing::error!(error = %format!("{e:#}"), retry_in_s = self.backoff.as_secs(), "STT session did not open");
-                self.reopen = Some(open_after(Arc::clone(&self.stt), self.backoff));
+                self.reopen = Some(open_after(Arc::clone(&self.stt), &self.cfg, self.backoff));
                 self.backoff = (self.backoff * 2).min(REOPEN_MAX);
                 Vec::new()
             }
@@ -241,7 +249,7 @@ impl<S: Clone + Eq + Send + 'static> Driver<S> {
                 Step::Stt(input) => self.send(input).await,
                 Step::Open => {
                     let rate = self.stt.caps().sample_rate;
-                    match self.stt.open(StreamingSttConfig::new(rate)).await {
+                    match self.stt.open(stt_config(&self.cfg, rate)).await {
                         Ok(session) => self.session = Some(session),
                         Err(e) => {
                             for s in self.listener.on_open_failed(format!("{e:#}")).into_iter().rev() {
@@ -334,7 +342,7 @@ impl<S: Clone + Eq + Send + 'static> Driver<S> {
         }
         if self.session.is_none() && !self.listener.per_hold() {
             // Its session went (or never came): open one as after a loss.
-            self.reopen = Some(open_after(Arc::clone(&self.stt), Duration::ZERO));
+            self.reopen = Some(open_after(Arc::clone(&self.stt), &self.cfg, Duration::ZERO));
         }
         let _ = self.out.send(HearEvent::SttSwapped);
     }

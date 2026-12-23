@@ -4,24 +4,30 @@
 //! Protocol (Mistral's *Realtime transcription* and *Turn detection*):
 //! connect to `/v1/audio/transcriptions/realtime?model=…` with a Bearer key →
 //! `session.created` → one `session.update` with every setting
-//! (`audio_format`, `target_streaming_delay_ms`, `turn_detection`) →
-//! `session.updated`; then `input_audio.append` (base64 PCM16 LE), answered by
+//! (`audio_format`, `target_streaming_delay_ms`, `turn_detection`, optional
+//! `language` / `languages` and `context_bias`) → `session.updated`; then
+//! `input_audio.append` (base64 PCM16 LE), answered by
 //! `transcription.text.delta` (final as sent, append only) and the turn events
 //! `turn.start`, `turn.eager_end`, `turn.resume`, `turn.end` (`end_reason`
 //! `threshold` | `timeout`). Settings lock at the first audio chunk, so they
-//! all go in the one update, before any audio. `input_audio.flush` and
-//! `input_audio.end` finish the audio; `transcription.done` follows.
+//! all go in the one update, before any audio. `input_audio.flush_now` forces
+//! immediate finalization of buffered audio, answered by
+//! `transcription.flush_done`; `input_audio.flush` and `input_audio.end`
+//! finish the audio and `transcription.done` follows.
 //!
 //! **Mapping.** `turn.start` → [`SttEvent::SpeechStarted`], each delta →
 //! [`SttEvent::Final`], `turn.eager_end` / `turn.resume` →
 //! [`SttEvent::EagerEnd`] / [`SttEvent::Resumed`], `turn.end` →
+//! sends `input_audio.flush_now` and holds the turn until
+//! `transcription.flush_done` arrives (or `end_hold` expires as a safety cap
+//! for servers that don't emit `flush_done`), then emits
 //! [`SttEvent::TurnEnded`] ([`TurnEnd::Silence`] or [`TurnEnd::Timeout`]).
-//! The last words' text trails `turn.end` by up to the streaming delay, so
-//! the turn is held open for one delay after it (or until the next
-//! `turn.start`) and the deltas meanwhile still belong to it. Text that
-//! arrives with no turn open (late beyond the hold) is a turn of its own,
-//! with no `SpeechStarted`, ended one hold later. [`SttInput::EndOfTurn`] is
-//! ignored: the provider ends turns.
+//! Text that arrives with no turn open (late beyond the hold) is a turn of
+//! its own, with no `SpeechStarted`, ended one hold later.
+//! [`SttInput::EndOfTurn`] sends `input_audio.flush_now` and holds until
+//! `transcription.flush_done` (or `end_hold`), then emits
+//! [`SttEvent::TurnEnded`] with [`TurnEnd::Requested`] (keeping an already
+//! held turn's reason).
 //!
 //! **Reconnect.** A dropped connection (a close, an I/O error, an unexpected
 //! `transcription.done`) is replaced in the background, with backoff; audio
@@ -139,10 +145,12 @@ pub struct VoxtralRealtimeStt {
     end_hold: Option<Duration>,
     handshake_timeout: Duration,
     backlog: Duration,
+    languages: Vec<String>,
+    context_bias: Vec<String>,
 }
 
 impl VoxtralRealtimeStt {
-    /// Mistral's hosted API, model `voxtral-mini-transcribe-realtime-3`.
+    /// Mistral's hosted API, model `voxtral-mini-transcribe-realtime-3-1`.
     pub fn new(api_key: impl Into<String>) -> Self {
         Self {
             api_key: api_key.into(),
@@ -153,6 +161,8 @@ impl VoxtralRealtimeStt {
             end_hold: None,
             handshake_timeout: Duration::from_secs(10),
             backlog: Duration::from_secs(10),
+            languages: Vec::new(),
+            context_bias: Vec::new(),
         }
     }
 
@@ -208,6 +218,27 @@ impl VoxtralRealtimeStt {
         self
     }
 
+    /// Default single language pin for sessions that don't specify languages
+    /// (e.g. `"en"`, `"yue"`).
+    pub fn with_language(mut self, language: impl Into<String>) -> Self {
+        self.languages = vec![language.into()];
+        self
+    }
+
+    /// Default candidate languages (1 to pin, 2–5 for candidate language
+    /// forcing; empty = auto-detect) for sessions that don't specify languages.
+    pub fn with_languages(mut self, languages: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.languages = languages.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Default context-bias terms or names for sessions that don't specify
+    /// `context_bias`.
+    pub fn with_context_bias(mut self, terms: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.context_bias = terms.into_iter().map(Into::into).collect();
+        self
+    }
+
     fn url(&self) -> String {
         realtime_ws::ws_url(&self.base_url, &format!("/v1/audio/transcriptions/realtime?model={}", self.model))
     }
@@ -230,13 +261,30 @@ impl StreamingStt for VoxtralRealtimeStt {
 
     async fn open(&self, cfg: StreamingSttConfig) -> Result<SttSession> {
         let delay_ms = self.delay_ms()?;
+        let languages = if cfg.languages.is_empty() { &self.languages } else { &cfg.languages };
+        let context_bias = if cfg.context_bias.is_empty() { &self.context_bias } else { &cfg.context_bias };
+        if languages.len() > 5 {
+            anyhow::bail!("{LABEL}: at most 5 languages are supported, got {}", languages.len());
+        }
+        let mut session = serde_json::Map::new();
+        session.insert("audio_format".into(), json!({"encoding": "pcm_s16le", "sample_rate": cfg.sample_rate}));
+        session.insert("target_streaming_delay_ms".into(), json!(delay_ms));
+        session.insert("turn_detection".into(), self.turn_detection.to_json());
+        match languages.len() {
+            0 => {}
+            1 => {
+                session.insert("language".into(), json!(languages[0]));
+            }
+            _ => {
+                session.insert("languages".into(), json!(languages));
+            }
+        }
+        if !context_bias.is_empty() {
+            session.insert("context_bias".into(), json!(context_bias));
+        }
         let update = json!({
             "type": "session.update",
-            "session": {
-                "audio_format": {"encoding": "pcm_s16le", "sample_rate": cfg.sample_rate},
-                "target_streaming_delay_ms": delay_ms,
-                "turn_detection": self.turn_detection.to_json(),
-            },
+            "session": Value::Object(session),
         });
         let dial = Arc::new(Dial {
             url: self.url(),
@@ -370,7 +418,7 @@ impl Worker {
                 }
                 inp = input.recv() => match inp {
                     Some(SttInput::Audio(chunk)) => self.on_audio(chunk.data).await,
-                    Some(SttInput::EndOfTurn) => debug!("voxtral realtime STT: EndOfTurn ignored, the provider ends turns"),
+                    Some(SttInput::EndOfTurn) => self.on_end_of_turn().await,
                     None => break,
                 },
             }
@@ -484,6 +532,21 @@ impl Worker {
         }
     }
 
+    async fn send_flush_now(&mut self) {
+        if let Some(ws) = self.active.as_mut() {
+            if let Err(e) = ws.send(control("input_audio.flush_now")).await {
+                self.lost(format!("send failed: {e}")).await;
+            }
+        }
+    }
+
+    async fn on_end_of_turn(&mut self) {
+        if !matches!(self.turn, Turn::Holding { .. }) {
+            self.turn = Turn::Holding { until: Instant::now() + self.hold, reason: TurnEnd::Requested };
+        }
+        self.send_flush_now().await;
+    }
+
     async fn end_held_turn(&mut self) {
         if let Turn::Holding { reason, .. } = self.turn {
             self.turn = Turn::Idle;
@@ -532,6 +595,12 @@ impl Worker {
                     _ => TurnEnd::Silence,
                 };
                 self.turn = Turn::Holding { until: Instant::now() + self.hold, reason };
+                self.send_flush_now().await;
+            }
+            "transcription.flush_done" => {
+                if matches!(self.turn, Turn::Holding { .. }) {
+                    self.end_held_turn().await;
+                }
             }
             "transcription.done" => {
                 if self.finishing {
@@ -827,18 +896,85 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn end_of_turn_is_ignored() {
+    async fn turn_end_sends_flush_now_and_closes_immediately_on_flush_done() {
         let mut server = FakeServer::start().await;
-        let stt = VoxtralRealtimeStt::local(&server.url);
+        let stt = VoxtralRealtimeStt::local(&server.url).with_end_hold(Duration::from_secs(30));
+        let (_tx, mut rx) = stt.open(StreamingSttConfig::default()).await.unwrap();
+        let conn = server.next_conn().await;
+
+        send(&conn, json!({"type": "turn.start", "time_s": 0.0}));
+        assert_eq!(next(&mut rx).await, SttEvent::SpeechStarted);
+        send(&conn, json!({"type": "turn.end", "time_s": 1.0, "end_reason": "threshold"}));
+        wait_for(|| server.types(0).contains(&"input_audio.flush_now".to_string())).await;
+
+        let started = Instant::now();
+        send(&conn, json!({"type": "transcription.text.delta", "text": "done"}));
+        send(&conn, json!({"type": "transcription.flush_done"}));
+        assert_eq!(next(&mut rx).await, SttEvent::Final("done".into()));
+        assert_eq!(next(&mut rx).await, SttEvent::TurnEnded { reason: TurnEnd::Silence });
+        assert!(started.elapsed() < Duration::from_secs(1), "closed on flush_done without waiting for 30s hold");
+    }
+
+    #[tokio::test]
+    async fn end_of_turn_sends_flush_now_and_ends_on_flush_done_or_hold() {
+        let mut server = FakeServer::start().await;
+        let stt = VoxtralRealtimeStt::local(&server.url).with_end_hold(Duration::from_secs(30));
         let (tx, mut rx) = stt.open(StreamingSttConfig::default()).await.unwrap();
         let conn = server.next_conn().await;
+
+        // Open turn: EndOfTurn sends flush_now and ends with Requested on flush_done.
         send(&conn, json!({"type": "turn.start", "time_s": 0.0}));
         assert_eq!(next(&mut rx).await, SttEvent::SpeechStarted);
         tx.send(SttInput::EndOfTurn).await.unwrap();
-        tx.send(audio(2)).await.unwrap();
-        wait_for(|| server.types(0).len() == 2).await;
-        assert_eq!(server.types(0), vec!["session.update", "input_audio.append"]);
-        assert!(rx.try_recv().is_err(), "no event for EndOfTurn");
+        wait_for(|| server.types(0).iter().filter(|t| *t == "input_audio.flush_now").count() == 1).await;
+        send(&conn, json!({"type": "transcription.text.delta", "text": "hello"}));
+        send(&conn, json!({"type": "transcription.flush_done"}));
+        assert_eq!(next(&mut rx).await, SttEvent::Final("hello".into()));
+        assert_eq!(next(&mut rx).await, SttEvent::TurnEnded { reason: TurnEnd::Requested });
+
+        // Already holding from turn.end: EndOfTurn keeps the provider's reason.
+        send(&conn, json!({"type": "turn.start", "time_s": 1.0}));
+        assert_eq!(next(&mut rx).await, SttEvent::SpeechStarted);
+        send(&conn, json!({"type": "turn.end", "time_s": 2.0, "end_reason": "timeout"}));
+        wait_for(|| server.types(0).iter().filter(|t| *t == "input_audio.flush_now").count() == 2).await;
+        tx.send(SttInput::EndOfTurn).await.unwrap();
+        wait_for(|| server.types(0).iter().filter(|t| *t == "input_audio.flush_now").count() == 3).await;
+        send(&conn, json!({"type": "transcription.flush_done"}));
+        assert_eq!(next(&mut rx).await, SttEvent::TurnEnded { reason: TurnEnd::Timeout });
+    }
+
+    #[tokio::test]
+    async fn session_update_includes_languages_and_context_bias_and_caps_at_five() {
+        let mut server = FakeServer::start().await;
+
+        // Single language -> "language", plus context_bias from provider defaults.
+        let stt = VoxtralRealtimeStt::local(&server.url)
+            .with_language("yue")
+            .with_context_bias(["SimplyVoice", "Mistral"]);
+        let (_tx1, _rx1) = stt.open(StreamingSttConfig::default()).await.unwrap();
+        let _c0 = server.next_conn().await;
+        let s0 = &server.messages(0)[0]["session"];
+        assert_eq!(s0["language"], "yue");
+        assert!(s0.get("languages").is_none());
+        assert_eq!(s0["context_bias"], json!(["SimplyVoice", "Mistral"]));
+
+        // Session config overrides provider defaults; 2..=5 -> "languages".
+        let cfg = StreamingSttConfig::default()
+            .with_languages(["en", "fr"])
+            .with_context_bias(["Voxtral"]);
+        let (_tx2, _rx2) = stt.open(cfg).await.unwrap();
+        let _c1 = server.next_conn().await;
+        let s1 = &server.messages(1)[0]["session"];
+        assert!(s1.get("language").is_none());
+        assert_eq!(s1["languages"], json!(["en", "fr"]));
+        assert_eq!(s1["context_bias"], json!(["Voxtral"]));
+
+        // > 5 languages -> error in open.
+        let err = stt
+            .open(StreamingSttConfig::default().with_languages(["en", "fr", "de", "es", "it", "pt"]))
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("at most 5 languages"), "{err:#}");
     }
 
     #[tokio::test]
@@ -889,7 +1025,7 @@ mod tests {
     fn the_url_follows_the_base_url_scheme() {
         assert_eq!(
             VoxtralRealtimeStt::new("k").url(),
-            "wss://api.mistral.ai/v1/audio/transcriptions/realtime?model=voxtral-mini-transcribe-realtime-3"
+            "wss://api.mistral.ai/v1/audio/transcriptions/realtime?model=voxtral-mini-transcribe-realtime-3-1"
         );
         assert_eq!(
             VoxtralRealtimeStt::local("http://localhost:8000/").with_model("m").url(),

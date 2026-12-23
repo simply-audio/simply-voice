@@ -19,7 +19,7 @@
 //! with streamed audio ([`SentenceTts`]); both share one worker and the
 //! sentence rule of [`SentenceChunker`].
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -60,16 +60,66 @@ pub enum TtsEvent {
 }
 
 /// Settings for one streaming TTS session.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 #[non_exhaustive]
 pub struct StreamingTtsConfig {
     /// Provider-specific voice id. Empty uses the provider's default.
     pub voice: String,
+    /// Base language code (e.g. `"en"`, `"fr"`, `"yue"`).
+    pub language: Option<String>,
+    /// Accent or locale code (e.g. `"en-GB"`, `"fr"`).
+    pub voice_locale: Option<String>,
+    /// Expressiveness / prosody strength (1.0–4.0 on Voxtral 3.1).
+    pub expressiveness: Option<f32>,
+    /// Word-to-IPA phoneme hints for pronunciation control.
+    pub phoneme_hints: BTreeMap<String, Vec<String>>,
+    /// Reference audio clip for voice cloning (up to 30 s on Voxtral 3.1).
+    pub ref_audio: Option<Bytes>,
 }
 
 impl StreamingTtsConfig {
     pub fn new(voice: impl Into<String>) -> Self {
-        Self { voice: voice.into() }
+        Self { voice: voice.into(), ..Self::default() }
+    }
+
+    /// Base language code (e.g. `"en"`, `"fr"`, `"yue"`).
+    pub fn with_language(mut self, language: impl Into<String>) -> Self {
+        self.language = Some(language.into());
+        self
+    }
+
+    /// Accent or locale code (e.g. `"en-GB"`, `"fr"`).
+    pub fn with_voice_locale(mut self, locale: impl Into<String>) -> Self {
+        self.voice_locale = Some(locale.into());
+        self
+    }
+
+    /// Expressiveness / prosody strength (1.0–4.0 on Voxtral 3.1).
+    pub fn with_expressiveness(mut self, expressiveness: f32) -> Self {
+        self.expressiveness = Some(expressiveness);
+        self
+    }
+
+    /// Replace the word-to-IPA phoneme hints map.
+    pub fn with_phoneme_hints(mut self, hints: BTreeMap<String, Vec<String>>) -> Self {
+        self.phoneme_hints = hints;
+        self
+    }
+
+    /// Add a single word-to-IPA phoneme hint.
+    pub fn with_phoneme_hint(
+        mut self,
+        word: impl Into<String>,
+        phonemes: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.phoneme_hints.insert(word.into(), phonemes.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Reference audio clip for voice cloning (up to 30 s on Voxtral 3.1).
+    pub fn with_ref_audio(mut self, audio: impl Into<Bytes>) -> Self {
+        self.ref_audio = Some(audio.into());
+        self
     }
 }
 

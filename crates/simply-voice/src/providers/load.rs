@@ -63,13 +63,12 @@ pub const KYUTAI_EOT_CONSECUTIVE: &str = "KYUTAI_EOT_CONSECUTIVE";
 /// `.safetensors` embedding. Unset: the first bundled voice.
 pub const POCKET_TTS_VOICE: &str = "POCKET_TTS_VOICE";
 
-/// How long hosted Voxtral's realtime transcription holds a turn open after
-/// its `turn.end` for the last words' text. The text trails the audio by the
-/// streaming delay (240 ms), less than the 300 ms of silence its turn end
-/// takes, so the last words are in before the end: the hold is a margin,
-/// and the provider's default (the whole streaming delay) only adds to
-/// every turn.
-pub const VOXTRAL_END_HOLD: std::time::Duration = std::time::Duration::from_millis(80);
+/// Safety cap for how long hosted Voxtral's realtime transcription holds a
+/// turn open after `turn.end` (or `EndOfTurn`) while waiting for
+/// `transcription.flush_done` in response to `input_audio.flush_now`. On
+/// Voxtral 3.1 finalization typically arrives in ~200 ms; this cap ensures a
+/// server that does not emit `flush_done` still closes the turn promptly.
+pub const VOXTRAL_END_HOLD: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A provider id and whether this build has it.
 struct Known {

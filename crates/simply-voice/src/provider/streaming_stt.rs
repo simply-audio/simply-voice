@@ -121,11 +121,36 @@ pub struct SttCaps {
 pub struct StreamingSttConfig {
     /// The sample rate of the PCM16 audio the caller sends.
     pub sample_rate: u32,
+    /// Language codes to bias or pin recognition: empty for auto-detect, one
+    /// code to pin a single language (e.g. `"en"`, `"yue"`), or 2–5 codes
+    /// for candidate language forcing where the provider supports it.
+    pub languages: Vec<String>,
+    /// Terms or names to bias spelling (context bias) where the provider
+    /// supports it.
+    pub context_bias: Vec<String>,
 }
 
 impl StreamingSttConfig {
     pub fn new(sample_rate: u32) -> Self {
-        Self { sample_rate }
+        Self { sample_rate, languages: Vec::new(), context_bias: Vec::new() }
+    }
+
+    /// Pin recognition to a single language (e.g. `"en"`, `"yue"`).
+    pub fn with_language(mut self, language: impl Into<String>) -> Self {
+        self.languages = vec![language.into()];
+        self
+    }
+
+    /// Restrict recognition to one or more candidate languages (empty = auto-detect).
+    pub fn with_languages(mut self, languages: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.languages = languages.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Terms or names to help spelling (context bias).
+    pub fn with_context_bias(mut self, terms: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.context_bias = terms.into_iter().map(Into::into).collect();
+        self
     }
 }
 

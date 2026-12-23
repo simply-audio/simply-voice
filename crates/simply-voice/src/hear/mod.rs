@@ -195,6 +195,10 @@ pub struct HearConfig {
     pub barge_in: Vec<BargeInTrigger>,
     pub echo: EchoPolicy,
     pub timing: Timing,
+    /// Language codes forwarded to the STT session (empty = auto-detect).
+    pub languages: Vec<String>,
+    /// Context-bias terms or names forwarded to the STT session.
+    pub context_bias: Vec<String>,
 }
 
 impl Default for HearConfig {
@@ -205,6 +209,8 @@ impl Default for HearConfig {
             barge_in: vec![BargeInTrigger::Press],
             echo: EchoPolicy::default(),
             timing: Timing::default(),
+            languages: Vec::new(),
+            context_bias: Vec::new(),
         }
     }
 }

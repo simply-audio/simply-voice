@@ -14,7 +14,13 @@ fn chat_line() -> SpokenText {
 /// A desktop agent's options: no sentence cap, about 300 characters, URLs
 /// as their host, paths as their file name.
 fn desktop() -> SpokenText {
-    SpokenText { max_sentences: None, max_chars: Some(300), paths_to_file_names: true, urls_to_host: true }
+    SpokenText {
+        max_sentences: None,
+        max_chars: Some(300),
+        paths_to_file_names: true,
+        urls_to_host: true,
+        ..SpokenText::default()
+    }
 }
 
 fn line(text: &str) -> String {
@@ -238,6 +244,30 @@ fn zero_caps_say_nothing() {
     assert_eq!(none.clean("Hello there."), "");
     let none = SpokenText { max_chars: Some(0), ..SpokenText::default() };
     assert_eq!(none.clean("Hello there."), "");
+}
+
+#[test]
+fn inline_tts_cues_are_stripped_by_default_and_preserved_when_enabled() {
+    let text = "Hello [pause] world [pause=long] [laugh] and [sigh], read [docs](https://example.com) now.";
+    assert_eq!(line(text), "Hello world and, read docs now.");
+    assert_eq!(line("Wait [pause=short], really?"), "Wait, really?");
+    assert_eq!(line("[pause] Hello."), "Hello.");
+
+    let keep = SpokenText { preserve_cues: true, ..SpokenText::default() };
+    assert_eq!(
+        keep.clean(text),
+        "Hello [pause] world [pause=long] [laugh] and [sigh], read docs now."
+    );
+    assert_eq!(keep.clean("Hold on [pause=1.5] okay."), "Hold on [pause=1.5] okay.");
+    // Streaming across delta boundaries preserves cues identically.
+    assert_eq!(
+        stream(&keep, &["Hello [pau", "se] [pau", "se=long] world."]),
+        "Hello [pause] [pause=long] world."
+    );
+    assert_eq!(
+        stream(&chat_line(), &["Hello [pau", "se] [pau", "se=long] world."]),
+        "Hello world."
+    );
 }
 
 // Any split.

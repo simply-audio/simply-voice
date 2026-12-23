@@ -521,6 +521,54 @@ async fn the_last_utterance_is_written_as_a_wav() {
     let _ = std::fs::remove_file(&path);
 }
 
+#[tokio::test]
+async fn tts_config_is_forwarded_preserved_across_reopen_and_rebind_and_updated_by_rebind_config() {
+    let sink = Arc::new(RecordingSink::instant());
+    let (tts, mut sessions) = ManualTts::new(AudioFormat::f32(24_000));
+    let opts = SpeakOptions {
+        tts: crate::StreamingTtsConfig::default()
+            .with_language("en")
+            .with_voice_locale("en-GB")
+            .with_expressiveness(2.5)
+            .with_phoneme_hint("Voxtral", ["v", "ɔ", "k", "s", "t", "r", "ə", "l"]),
+        ..SpeakOptions::default()
+    };
+    let sp = Speak::open(tts.clone(), "voice_478", sink.clone(), opts).await.unwrap();
+    let s0 = sessions.recv().await.unwrap();
+    assert_eq!(s0.cfg.voice, "voice_478");
+    assert_eq!(s0.cfg.language.as_deref(), Some("en"));
+    assert_eq!(s0.cfg.voice_locale.as_deref(), Some("en-GB"));
+    assert_eq!(s0.cfg.expressiveness, Some(2.5));
+    assert!(s0.cfg.phoneme_hints.contains_key("Voxtral"));
+
+    // Session closes -> reopen preserves the full StreamingTtsConfig.
+    drop(s0);
+    settle().await;
+    say_text(&sp.handle(), "Reopen me.").await;
+    let mut s1 = sessions.recv().await.unwrap();
+    assert_eq!(s1.cfg.voice, "voice_478");
+    assert_eq!(s1.cfg.language.as_deref(), Some("en"));
+    assert_eq!(s1.cfg.expressiveness, Some(2.5));
+    expect_inputs(&mut s1, &[TtsInput::Text("Reopen me.".into()), TtsInput::Flush]).await;
+    s1.events.send(TtsEvent::UtteranceDone).await.unwrap();
+    settle().await;
+
+    // rebind updates voice while keeping the other StreamingTtsConfig fields.
+    sp.rebind(tts.clone(), "voice_592").await.unwrap();
+    let s2 = sessions.recv().await.unwrap();
+    assert_eq!(s2.cfg.voice, "voice_592");
+    assert_eq!(s2.cfg.language.as_deref(), Some("en"));
+    assert_eq!(s2.cfg.expressiveness, Some(2.5));
+
+    // rebind_config replaces the full StreamingTtsConfig.
+    let new_cfg = crate::StreamingTtsConfig::new("voice_478")
+        .with_language("fr")
+        .with_expressiveness(3.5);
+    sp.rebind_config(tts.clone(), new_cfg.clone()).await.unwrap();
+    let s3 = sessions.recv().await.unwrap();
+    assert_eq!(s3.cfg, new_cfg);
+}
+
 // ---- The session: reopen, rebind, close ----
 
 #[tokio::test]

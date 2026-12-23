@@ -6,9 +6,12 @@
 //! Works with both Mistral's hosted API and local vLLM serving.
 //! Set `base_url` to point at your local vLLM instance.
 
+use std::collections::BTreeMap;
+
 use anyhow::Result;
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
+use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -20,17 +23,118 @@ use crate::audio::{Audio, AudioChunk};
 use crate::provider::{SttProvider, TtsProvider, Transcription, Voice};
 
 pub(crate) const DEFAULT_BASE_URL: &str = "https://api.mistral.ai";
-/// Voxtral Mini Transcribe Realtime 3: both `transcribe` (one connection per
+/// Voxtral Mini Transcribe Realtime 3.1: both `transcribe` (one connection per
 /// utterance, no session settings) and the streaming
 /// [`VoxtralRealtimeStt`](super::VoxtralRealtimeStt) use it.
-pub(crate) const DEFAULT_STT_MODEL: &str = "voxtral-mini-transcribe-realtime-3";
-/// Voxtral TTS 3: the REST endpoint and the realtime one
+pub(crate) const DEFAULT_STT_MODEL: &str = "voxtral-mini-transcribe-realtime-3-1";
+/// Voxtral TTS 3.1: the REST endpoint and the realtime one
 /// ([`VoxtralRealtimeTts`](super::VoxtralRealtimeTts)) both serve it, and it
 /// takes Voxtral 2's voices as well as its own.
-pub(crate) const DEFAULT_TTS_MODEL: &str = "voxtral-mini-tts-3-0";
+pub(crate) const DEFAULT_TTS_MODEL: &str = "voxtral-mini-tts-3-1";
 /// Default English voice when callers pass an empty voice ID: Sheila
-/// (`en-US`, female), Mistral's documented Voxtral TTS 3 preset.
+/// (`en-US`, female), Mistral's documented Voxtral TTS 3.1 preset.
 pub(crate) const DEFAULT_VOICE: &str = "voice_478";
+
+/// Maximum reference audio clip duration for voice cloning on Voxtral 3.1.
+const MAX_REF_AUDIO_SECS: f64 = 30.0;
+
+/// Voxtral 3.1 TTS generation options shared between REST and realtime.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct VoxtralTtsOptions {
+    pub(crate) language: Option<String>,
+    pub(crate) voice_locale: Option<String>,
+    pub(crate) expressiveness: Option<f32>,
+    pub(crate) phoneme_hints: BTreeMap<String, Vec<String>>,
+    pub(crate) ref_audio: Option<Bytes>,
+}
+
+impl VoxtralTtsOptions {
+    pub(crate) fn validate(&self, label: &str) -> Result<()> {
+        if let Some(expr) = self.expressiveness {
+            if !expr.is_finite() || !(1.0..=4.0).contains(&expr) {
+                anyhow::bail!("{label}: expressiveness {expr} must be between 1.0 and 4.0");
+            }
+        }
+        if let Some(ref audio) = self.ref_audio {
+            if let Some(secs) = wav_duration_secs(audio) {
+                if secs > MAX_REF_AUDIO_SECS {
+                    anyhow::bail!(
+                        "{label}: ref_audio duration ({secs:.1}s) exceeds the 30-second cloning clip cap"
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_to_json(&self, obj: &mut serde_json::Map<String, Value>, voice: &str) {
+        if let Some(ref audio) = self.ref_audio {
+            obj.insert("ref_audio".into(), json!(STANDARD.encode(audio)));
+        } else {
+            let voice_id = if voice.is_empty() { DEFAULT_VOICE } else { voice };
+            obj.insert("voice".into(), json!(voice_id));
+        }
+        if let Some(ref lang) = self.language {
+            if !lang.is_empty() {
+                obj.insert("language".into(), json!(lang));
+            }
+        }
+        if let Some(ref locale) = self.voice_locale {
+            if !locale.is_empty() {
+                obj.insert("voice_locale".into(), json!(locale));
+            }
+        }
+        if let Some(expr) = self.expressiveness {
+            obj.insert("expressiveness".into(), json!(expr));
+        }
+        if !self.phoneme_hints.is_empty() {
+            obj.insert("phoneme_hints".into(), json!(self.phoneme_hints));
+        }
+    }
+}
+
+/// Duration in seconds of a RIFF/WAVE clip, or `None` if `bytes` does not
+/// carry a recognizable WAV header.
+pub(crate) fn wav_duration_secs(bytes: &[u8]) -> Option<f64> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut offset = 12usize;
+    let mut byte_rate = 0u32;
+    let mut data_size: Option<u64> = None;
+    while offset + 8 <= bytes.len() {
+        let id = &bytes[offset..offset + 4];
+        let size = u32::from_le_bytes([
+            bytes[offset + 4],
+            bytes[offset + 5],
+            bytes[offset + 6],
+            bytes[offset + 7],
+        ]);
+        let data_start = offset + 8;
+        if id == b"fmt " && size >= 16 && data_start + 16 <= bytes.len() {
+            byte_rate = u32::from_le_bytes([
+                bytes[data_start + 8],
+                bytes[data_start + 9],
+                bytes[data_start + 10],
+                bytes[data_start + 11],
+            ]);
+        } else if id == b"data" {
+            let actual = if size == u32::MAX {
+                bytes.len().saturating_sub(data_start) as u64
+            } else {
+                size as u64
+            };
+            data_size = Some(actual);
+        }
+        let step = (size as usize).saturating_add((size as usize) & 1);
+        offset = data_start.saturating_add(step);
+    }
+    let data = data_size?;
+    if byte_rate == 0 {
+        return None;
+    }
+    Some(data as f64 / byte_rate as f64)
+}
 
 /// Maximum voices requested per page (Mistral's documented cap is 100).
 const VOICES_PAGE_SIZE: usize = 100;
@@ -43,6 +147,7 @@ pub struct VoxtralProvider {
     base_url: String,
     stt_model: String,
     tts_model: String,
+    tts_options: VoxtralTtsOptions,
 }
 
 impl VoxtralProvider {
@@ -54,6 +159,7 @@ impl VoxtralProvider {
             base_url: DEFAULT_BASE_URL.to_string(),
             stt_model: DEFAULT_STT_MODEL.to_string(),
             tts_model: DEFAULT_TTS_MODEL.to_string(),
+            tts_options: VoxtralTtsOptions::default(),
         }
     }
 
@@ -65,6 +171,7 @@ impl VoxtralProvider {
             base_url: base_url.into(),
             stt_model: "mistralai/Voxtral-Mini-4B-Realtime-2602".to_string(),
             tts_model: "mistralai/Voxtral-4B-TTS-2603".to_string(),
+            tts_options: VoxtralTtsOptions::default(),
         }
     }
 
@@ -78,12 +185,56 @@ impl VoxtralProvider {
         self
     }
 
-    /// Realtime TTS on the same server, key and TTS model, behind
-    /// [`StreamingTts`](crate::StreamingTts).
+    /// Base language code for TTS (e.g. `"en"`, `"fr"`, `"yue"`).
+    pub fn with_language(mut self, language: impl Into<String>) -> Self {
+        self.tts_options.language = Some(language.into());
+        self
+    }
+
+    /// Accent or locale code for TTS (e.g. `"en-GB"`, `"fr"`).
+    pub fn with_voice_locale(mut self, locale: impl Into<String>) -> Self {
+        self.tts_options.voice_locale = Some(locale.into());
+        self
+    }
+
+    /// Expressiveness / prosody strength for TTS (1.0–4.0 on Voxtral 3.1).
+    pub fn with_expressiveness(mut self, expressiveness: f32) -> Self {
+        self.tts_options.expressiveness = Some(expressiveness);
+        self
+    }
+
+    /// Replace the word-to-IPA phoneme hints map for TTS.
+    pub fn with_phoneme_hints(mut self, hints: BTreeMap<String, Vec<String>>) -> Self {
+        self.tts_options.phoneme_hints = hints;
+        self
+    }
+
+    /// Add a single word-to-IPA phoneme hint for TTS.
+    pub fn with_phoneme_hint(
+        mut self,
+        word: impl Into<String>,
+        phonemes: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.tts_options
+            .phoneme_hints
+            .insert(word.into(), phonemes.into_iter().map(Into::into).collect());
+        self
+    }
+
+    /// Reference audio clip for zero-shot voice cloning (up to 30 s on
+    /// Voxtral 3.1). When set, `"voice"` is omitted from the request.
+    pub fn with_ref_audio(mut self, audio: impl Into<Bytes>) -> Self {
+        self.tts_options.ref_audio = Some(audio.into());
+        self
+    }
+
+    /// Realtime TTS on the same server, key, TTS model and TTS options,
+    /// behind [`StreamingTts`](crate::StreamingTts).
     pub fn realtime_tts(&self) -> super::VoxtralRealtimeTts {
         super::VoxtralRealtimeTts::new(self.api_key.clone())
             .with_base_url(self.base_url.clone())
             .with_model(self.tts_model.clone())
+            .with_tts_options(self.tts_options.clone())
     }
 
     /// Realtime transcription with turn detection on the same server, key and
@@ -388,22 +539,17 @@ impl SttProvider for VoxtralProvider {
 #[async_trait]
 impl TtsProvider for VoxtralProvider {
     async fn synthesize(&self, text: &str, voice: &str) -> Result<Audio> {
-        let voice_id = if voice.is_empty() {
-            DEFAULT_VOICE
-        } else {
-            voice
-        };
+        self.tts_options.validate("Voxtral TTS")?;
 
-        let body = json!({
-            "model": self.tts_model,
-            "input": text,
-            "voice": voice_id,
-            "response_format": "pcm",
-        });
+        let mut body = serde_json::Map::new();
+        body.insert("model".into(), json!(self.tts_model));
+        body.insert("input".into(), json!(text));
+        body.insert("response_format".into(), json!("pcm"));
+        self.tts_options.apply_to_json(&mut body, voice);
 
         let mut req = self.client
             .post(self.http_url("/v1/audio/speech"))
-            .json(&body);
+            .json(&Value::Object(body));
 
         if !self.api_key.is_empty() {
             req = req.bearer_auth(&self.api_key);
@@ -429,6 +575,8 @@ impl TtsProvider for VoxtralProvider {
     }
 
     async fn stream(&self) -> Result<(mpsc::Sender<String>, mpsc::Receiver<AudioChunk>)> {
+        self.tts_options.validate("Voxtral TTS")?;
+
         // Voxtral TTS is not streaming — accumulate text, synthesize once.
         let (text_tx, mut text_rx) = mpsc::channel::<String>(32);
         let (audio_tx, audio_rx) = mpsc::channel::<AudioChunk>(32);
@@ -437,6 +585,7 @@ impl TtsProvider for VoxtralProvider {
         let api_key = self.api_key.clone();
         let url = self.http_url("/v1/audio/speech");
         let model = self.tts_model.clone();
+        let tts_options = self.tts_options.clone();
 
         tokio::spawn(async move {
             let mut full_text = String::new();
@@ -448,14 +597,13 @@ impl TtsProvider for VoxtralProvider {
                 return;
             }
 
-            let body = json!({
-                "model": model,
-                "input": full_text,
-                "voice": DEFAULT_VOICE,
-                "response_format": "pcm",
-            });
+            let mut body = serde_json::Map::new();
+            body.insert("model".into(), json!(model));
+            body.insert("input".into(), json!(full_text));
+            body.insert("response_format".into(), json!("pcm"));
+            tts_options.apply_to_json(&mut body, "");
 
-            let mut req = client.post(&url).json(&body);
+            let mut req = client.post(&url).json(&Value::Object(body));
             if !api_key.is_empty() {
                 req = req.bearer_auth(&api_key);
             }
@@ -789,5 +937,74 @@ mod tests {
         let v: Voice = serde_json::from_str(old_json).unwrap();
         assert_eq!(v, Voice::new("v1", "Alice"));
         assert_eq!(serde_json::to_string(&v).unwrap(), old_json);
+    }
+
+    #[test]
+    fn default_models_are_voxtral_3_1_and_local_stays_open_weights() {
+        let hosted = VoxtralProvider::new("k".into());
+        assert_eq!(hosted.stt_model, "voxtral-mini-transcribe-realtime-3-1");
+        assert_eq!(hosted.tts_model, "voxtral-mini-tts-3-1");
+        let local = VoxtralProvider::local("http://127.0.0.1:8000");
+        assert_eq!(local.stt_model, "mistralai/Voxtral-Mini-4B-Realtime-2602");
+        assert_eq!(local.tts_model, "mistralai/Voxtral-4B-TTS-2603");
+    }
+
+    #[tokio::test]
+    async fn rest_tts_carries_3_1_options_and_validates_ref_audio_and_expressiveness() {
+        let pcm_f32: Vec<u8> = [0.25f32, -0.25f32].iter().flat_map(|s| s.to_le_bytes()).collect();
+        let audio_b64 = STANDARD.encode(&pcm_f32);
+        let server = FakeHttpServer::start(move |req| match req.target.as_str() {
+            "/v1/audio/speech" => (200, json!({ "audio_data": audio_b64 }).to_string()),
+            other => (404, json!({ "error": other }).to_string()),
+        })
+        .await;
+
+        let provider = VoxtralProvider::local(&server.url)
+            .with_language("en")
+            .with_voice_locale("en-GB")
+            .with_expressiveness(2.0)
+            .with_phoneme_hint("Lumina", ["l", "u", "m", "i", "n", "ə"]);
+        provider.synthesize("Hello", "voice_478").await.unwrap();
+
+        // With ref_audio, voice is omitted.
+        let raw_clip = b"not-a-wav-header-bytes".to_vec();
+        let cloned = VoxtralProvider::local(&server.url).with_ref_audio(raw_clip.clone());
+        cloned.synthesize("Hello", "voice_478").await.unwrap();
+
+        {
+            let reqs = server.requests.lock().unwrap();
+            let body0: Value = serde_json::from_str(&reqs[0].body).unwrap();
+            assert_eq!(body0["voice"], "voice_478");
+            assert_eq!(body0["language"], "en");
+            assert_eq!(body0["voice_locale"], "en-GB");
+            assert_eq!(body0["expressiveness"].as_f64().unwrap() as f32, 2.0);
+            assert_eq!(body0["phoneme_hints"]["Lumina"], json!(["l", "u", "m", "i", "n", "ə"]));
+
+            let body1: Value = serde_json::from_str(&reqs[1].body).unwrap();
+            assert!(body1.get("voice").is_none());
+            assert_eq!(body1["ref_audio"], STANDARD.encode(&raw_clip));
+        }
+
+        // Invalid expressiveness fails before hitting the server.
+        let bad_expr = VoxtralProvider::local(&server.url).with_expressiveness(5.0);
+        assert!(bad_expr.synthesize("Hi", "").await.is_err());
+
+        // > 30 s WAV fails with 30-second cap error.
+        let mut wav_31s = Vec::with_capacity(44);
+        wav_31s.extend_from_slice(b"RIFF");
+        wav_31s.extend_from_slice(&(36u32 + 16_000 * 2 * 31).to_le_bytes());
+        wav_31s.extend_from_slice(b"WAVEfmt ");
+        wav_31s.extend_from_slice(&16u32.to_le_bytes());
+        wav_31s.extend_from_slice(&1u16.to_le_bytes());
+        wav_31s.extend_from_slice(&1u16.to_le_bytes());
+        wav_31s.extend_from_slice(&16_000u32.to_le_bytes());
+        wav_31s.extend_from_slice(&(16_000u32 * 2).to_le_bytes());
+        wav_31s.extend_from_slice(&2u16.to_le_bytes());
+        wav_31s.extend_from_slice(&16u16.to_le_bytes());
+        wav_31s.extend_from_slice(b"data");
+        wav_31s.extend_from_slice(&(16_000u32 * 2 * 31).to_le_bytes());
+        let too_long = VoxtralProvider::local(&server.url).with_ref_audio(wav_31s);
+        let err = too_long.synthesize("Hi", "").await.unwrap_err();
+        assert!(format!("{err:#}").contains("30-second"), "{err:#}");
     }
 }

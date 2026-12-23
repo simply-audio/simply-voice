@@ -26,7 +26,7 @@ simply-voice ├─ StreamingTts ─── open(cfg) → (format, text in, audio
 * **In**: `TtsInput::Text(delta)` as text is written (spaces included), `Flush` at the end of each utterance, `Cancel` to drop everything queued or playing.
 * **Out**: `TtsEvent::Audio(chunk)` in the declared format; one `UtteranceDone` or one `Error(why)` per `Flush`, in order; `Cancelled` per `Cancel`, after which nothing belongs to the dropped utterances.
 * **The session stays usable** after a cancel or an error. Dropping the sender speaks what is queued, then closes the receiver. Keep reading events: a full event channel holds the session up, cancels included.
-* **`VoxtralRealtimeTts`** (feature `voxtral`) streams for real over Mistral's realtime WebSocket: audio can start before the flush, and a cancel swaps in a spare connection opened in advance. Audio is float32 mono 24 kHz. `VoxtralProvider::realtime_tts()` makes one with the provider's key, server and model; `with_streaming_mode(VoxtralStreamingMode::LongForm)` trades latency for quality.
+* **`VoxtralRealtimeTts`** (feature `voxtral`) streams for real over Mistral's realtime WebSocket (`voxtral-mini-tts-3-1` by default): audio can start before the flush, and a cancel swaps in a spare connection opened in advance. Audio is float32 mono 24 kHz. `VoxtralProvider::realtime_tts()` makes one with the provider's key, server, model and TTS options; `with_streaming_mode(VoxtralStreamingMode::LongForm)` trades latency for quality; `StreamingTtsConfig` (or provider builders) sets `language`, `voice_locale`, `expressiveness` (1.0–4.0), `phoneme_hints`, and `ref_audio` (up to 30 s for voice cloning).
 * **`GeminiRealtimeTts`** (feature `gemini`) speaks through Gemini's streaming TTS (`gemini-3.8-flash-lite-tts`), which takes one text per request. Text is cut into sentences as it arrives and each sentence is one streamed request, in order: the first starts before the flush, the flush sends the trailing fragment, a cancel drops the request in flight. Audio is PCM16 mono 24 kHz; prosody starts afresh at each sentence. `GeminiProvider::realtime_tts()` makes one with the provider's key; `with_style("casual, friendly")` sets one delivery style for every sentence.
 * **`PocketTtsProvider`** (feature `pocket-tts`) implements `StreamingTts` natively over `SentenceStreamingTts`: text is cut into sentences as it arrives, each Mimi frame is emitted as float32 mono at `PocketTtsProvider::sample_rate()` as it is produced, `StreamingTtsConfig::voice` is honoured (empty uses the default voice), and a cancel or dropped receiver stops generation within one frame and releases the model.
 * **`SentenceStreamingTts::new(provider)`** does the same for any provider that speaks one text per request with streamed audio: implement `SentenceTts` (`format()`, `speak(text, voice) -> AudioStream`). `SentenceChunker` is the sentence cutter on its own.
@@ -40,10 +40,11 @@ simply-voice ├─ StreamingTts ─── open(cfg) → (format, text in, audio
 * **Out**, grouped into turns: `SpeechStarted`; `Partial(text)`, replacing the previous partial; `Final(text)`, appended as is, never revised; `EagerEnd` and `Resumed`; then exactly one `TurnEnded { reason }` per turn, after all its text. `Error(why)` doesn't end the turn, and the session goes on.
 * **`caps().ends_turns`** says who ends the turn. A provider that does sends `SpeechStarted`, ends the turn itself and may ignore `EndOfTurn`, so keep sending audio, silence included. One that doesn't sends no `SpeechStarted` and answers every `EndOfTurn` with one `TurnEnded`, transcribing the audio sent since the previous one.
 * **Dropping the sender** finishes what is in flight (an open turn ends with `TurnEnd::Closed`), then closes the receiver. Keep reading events.
-* **`VoxtralRealtimeStt`** (feature `voxtral`) keeps one WebSocket to Mistral's realtime transcription open, with its turn detection:
+* **`VoxtralRealtimeStt`** (feature `voxtral`) keeps one WebSocket to Mistral's realtime transcription open (`voxtral-mini-transcribe-realtime-3-1` by default), with its turn detection:
   * Mistral's "Aggressive" values by default (a turn can end 300 ms into a pause, 2.5 s at most), set with `with_turn_detection(VoxtralTurnDetection)`.
   * A 240 ms streaming delay (`with_streaming_delay`).
-  * After the provider's turn end, the turn stays open one streaming delay for its last words.
+  * On `turn.end` or `SttInput::EndOfTurn`, sends `input_audio.flush_now` and closes the turn as soon as `transcription.flush_done` arrives (with `end_hold` as a safety cap).
+  * `StreamingSttConfig` (or provider builders) sets `languages` (1 to pin a language, 2–5 for candidate language forcing) and `context_bias` (terms/names to help spelling).
   * A dropped connection reconnects on its own. The audio sent meanwhile is kept, and an open turn ends with `TurnEnd::ConnectionLost`.
   * `VoxtralProvider::realtime_stt()` makes one with the provider's key, server and model.
 * **`GeminiRealtimeStt`** (feature `gemini`) keeps one Live API WebSocket to `gemini-3.5-transcribe-live` open, with hybrid voice activity detection:
@@ -62,7 +63,7 @@ simply-voice ├─ StreamingTts ─── open(cfg) → (format, text in, audio
 | `kyutai` | `KyutaiSttProvider` | ✅ | | locally, candle |
 | `pocket-tts` | `PocketTtsProvider` | | ✅ | locally, candle |
 | `whisper` | `WhisperProvider` | ✅ | | locally, whisper.cpp |
-| `voxtral` | `VoxtralProvider`, `VoxtralRealtimeTts`, `VoxtralRealtimeStt` | ✅ | ✅ | remote API (Voxtral 3 models by default) |
+| `voxtral` | `VoxtralProvider`, `VoxtralRealtimeTts`, `VoxtralRealtimeStt` | ✅ | ✅ | remote API (Voxtral 3.1 models by default) |
 | `gemini` | `GeminiProvider`, `GeminiRealtimeStt`, `GeminiRealtimeTts` | ✅ | ✅ | remote API |
 | `elevenlabs` | `ElevenLabsProvider` | ✅ | ✅ | remote API |
 

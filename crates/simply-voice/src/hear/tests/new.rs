@@ -253,6 +253,41 @@ async fn offer_drops_and_counts_on_a_full_queue() {
     assert_eq!(hear.stats().frames_dropped, 2);
 }
 
+#[tokio::test]
+async fn hear_forwards_languages_and_context_bias_on_open_reopen_and_swap() {
+    let (stt1, mut sessions1) = ScriptedStt::manual(true);
+    let stt1 = Arc::new(stt1);
+    let cfg = HearConfig {
+        policy: Policy::HandsFree,
+        languages: vec!["en".into(), "fr".into()],
+        context_bias: vec!["SimplyVoice".into(), "Voxtral".into()],
+        ..HearConfig::default()
+    };
+    let (_tx, input) = input_channel::<u64>();
+    let (hear, mut rx) = Hear::spawn(cfg, Arc::clone(&stt1) as Arc<dyn StreamingStt>, ENDS_TURNS, EchoGate::new(), input);
+
+    // Initial open.
+    let s0 = tokio::time::timeout(Duration::from_secs(2), sessions1.recv()).await.unwrap().unwrap();
+    assert_eq!(stt1.configs()[0].languages, vec!["en", "fr"]);
+    assert_eq!(stt1.configs()[0].context_bias, vec!["SimplyVoice", "Voxtral"]);
+
+    // Drop session -> reopen carries the same languages & context_bias.
+    drop(s0);
+    let _s1 = tokio::time::timeout(Duration::from_secs(2), sessions1.recv()).await.unwrap().unwrap();
+    assert_eq!(rx.recv().await, Some(HearEvent::SttReopened));
+    assert_eq!(stt1.configs()[1].languages, vec!["en", "fr"]);
+    assert_eq!(stt1.configs()[1].context_bias, vec!["SimplyVoice", "Voxtral"]);
+
+    // Swap provider -> new provider gets the same languages & context_bias.
+    let (stt2, mut sessions2) = ScriptedStt::manual(true);
+    let stt2 = Arc::new(stt2);
+    hear.swap_stt(Arc::clone(&stt2) as Arc<dyn StreamingStt>, ENDS_TURNS);
+    let _s2 = tokio::time::timeout(Duration::from_secs(2), sessions2.recv()).await.unwrap().unwrap();
+    assert_eq!(rx.recv().await, Some(HearEvent::SttSwapped));
+    assert_eq!(stt2.configs()[0].languages, vec!["en", "fr"]);
+    assert_eq!(stt2.configs()[0].context_bias, vec!["SimplyVoice", "Voxtral"]);
+}
+
 // ---------------------------------------------------------------------------
 // The policy on an explicit clock
 // ---------------------------------------------------------------------------
