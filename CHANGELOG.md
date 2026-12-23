@@ -6,6 +6,10 @@ it is folded in here on landing.
 
 ## Unreleased
 
+#### Built with Rust 1.97.1 · 2026-12-23 12:59 · wrkrxmsq
+
+Nothing changes for you; the toolchain moves so agent-core can use current jj-lib.
+
 ## 0.5.0 · 2026-12-21
 
 #### Speech starts sooner, reports its first audio, and lines can be queued · 2026-12-21 11:49 · ovpotlqr
