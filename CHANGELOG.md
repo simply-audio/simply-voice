@@ -6,6 +6,26 @@ it is folded in here on landing.
 
 ## Unreleased
 
+#### Stop one spoken line without cutting off the rest, and give one answer longer to finish · 2026-12-24 08:42 · tnqwwtsn yprnurnr lxllxlnt
+
+`SpeakHandle::saying(text)` speaks a line as `say` does and hands back a
+`Saying` you can stop on its own (`stop()`, or a cloneable `SayStop` from
+`stopper()`). Only that line goes quiet: the epoch does not move, the reply
+in progress and anything queued after it still play, and nothing queued
+before it is cut off. A voice host can now stop a question it is still
+asking when you start answering, and still say the rest of its reply
+("Sent."). `say` and `stop()` behave as before.
+
+`Hear::set_next_utterance_timing(UtteranceTiming { end_silence, hold })`
+gives the next utterance its own end silence and hold, then goes back to the
+configured ones; `clear_next_utterance_timing()` forgets it. A long, paused
+answer to a question is no longer cut at the normal silence on Whisper (the
+energy detector's end silence now follows it), the hold covers Kyutai and
+Gemini and starts over each time you go on after a pause, so an answer with
+several pauses still arrives whole, and no second STT session is opened for
+it. Custom speech detectors can honour it through the new defaulted
+`SpeechDetector::set_end_silence`.
+
 ## 0.6.0 · 2026-12-23
 
 #### Voxtral 3.1 models, on-demand flush, and Hear/Speak options · 2026-12-23 13:38 · vluwultk
