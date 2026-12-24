@@ -571,6 +571,82 @@ async fn stopping_a_say_not_yet_sent_forgets_it() {
     assert!(!tts.said().contains(&SECOND.to_string()));
 }
 
+/// A say synthesized whole while its audio still plays is still stopped:
+/// the sink is cleared, nothing is speaking, the epoch stays, and a later
+/// say plays.
+#[tokio::test]
+async fn stopping_a_say_synthesized_but_still_playing_clears_the_sink() {
+    let sink = Arc::new(RecordingSink::held());
+    let (_tts, sp) = fake(&sink).await;
+    let h = sp.handle();
+    let speaking = h.speaking();
+    let question = h.saying(FIRST);
+    until("its audio, answered", || sink.chunks().len() == 2).await;
+    settle().await;
+    assert!(speaking.is_busy(), "its audio still plays");
+
+    let epoch = h.epoch();
+    question.stop();
+    assert_eq!(sink.clears(), 1, "cleared before stop returns");
+    assert!(!speaking.is_busy());
+    assert_eq!(h.epoch(), epoch, "the epoch stays");
+    assert!(tokio::time::timeout(Duration::from_secs(1), question.finished()).await.unwrap().stopped);
+
+    let later = h.saying(SECOND);
+    until("the later say's audio", || sink.chunks().len() == 4).await;
+    sink.finish();
+    let spoken = tokio::time::timeout(Duration::from_secs(1), later.finished()).await.unwrap();
+    assert!(!spoken.stopped && spoken.failed.is_empty());
+    assert_eq!(sink.clears(), 1);
+}
+
+/// A say whose first sentence is answered and still plays while its next
+/// is being synthesized: its audio is cleared with the synthesis.
+#[tokio::test]
+async fn stopping_a_say_between_its_sentences_clears_the_one_heard() {
+    let sink = Arc::new(RecordingSink::instant());
+    let (_tts, _sessions, sp, mut far) = manual(AudioFormat::f32(24_000), sink.clone()).await;
+    let h = sp.handle();
+    let question = h.saying(&format!("{FIRST} {SECOND}"));
+    expect_inputs(
+        &mut far,
+        &[TtsInput::Text(FIRST.into()), TtsInput::Flush, TtsInput::Text(SECOND.into()), TtsInput::Flush],
+    )
+    .await;
+    far.events.send(audio(480, 0.5)).await.unwrap();
+    far.events.send(TtsEvent::UtteranceDone).await.unwrap();
+    until("the first sentence's audio", || sink.samples().len() == 480).await;
+    settle().await;
+    question.stop();
+    assert_eq!(sink.clears(), 1, "the first sentence's audio is cleared");
+    expect_inputs(&mut far, &[TtsInput::Cancel]).await;
+    assert!(tokio::time::timeout(Duration::from_secs(1), question.finished()).await.unwrap().stopped);
+}
+
+/// When later speech's audio is already in the sink behind a synthesized
+/// say, the sink is left alone: nothing is cut off or heard twice, and
+/// the say's waiter still ends stopped.
+#[tokio::test]
+async fn stopping_a_synthesized_say_with_later_audio_behind_it_leaves_the_sink() {
+    let sink = Arc::new(RecordingSink::held());
+    let (_tts, sp) = fake(&sink).await;
+    let h = sp.handle();
+    let speaking = h.speaking();
+    let question = h.saying(FIRST);
+    assert_eq!(h.queue(SECOND), 1);
+    until("both audio, answered", || sink.chunks().len() == 4).await;
+    settle().await;
+
+    let epoch = h.epoch();
+    question.stop();
+    assert_eq!(sink.clears(), 0, "the later speech is not cut off");
+    assert_eq!(h.epoch(), epoch);
+    assert!(tokio::time::timeout(Duration::from_secs(1), question.finished()).await.unwrap().stopped);
+    assert!(speaking.is_busy(), "the sink plays on");
+    sink.finish();
+    assert!(!speaking.is_busy());
+}
+
 // ---- Speaking, resampling, the WAV ----
 
 #[tokio::test]

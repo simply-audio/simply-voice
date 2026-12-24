@@ -116,6 +116,10 @@ struct State {
     reply: Option<SpokenStream>,
     chunker: SentenceChunker,
     says: HashMap<u64, SayRecord>,
+    /// The say whose audio was the last written to the sink, if it was a
+    /// say's and the sink has not been cleared since: its audio may still
+    /// be playing after its sentences are answered, with nothing behind it.
+    tail: Option<u64>,
     /// Given to every utterance queued while it is set.
     watch: Option<Arc<Watch>>,
     /// The latest TTS session config, preserved across [`Speak::rebind`].
@@ -167,6 +171,7 @@ impl Shared {
         st.utterances.clear();
         st.reply = None;
         st.chunker.clear();
+        st.tail = None;
         self.sink.clear();
         self.sink.more_coming(false);
     }
@@ -194,19 +199,34 @@ impl Shared {
     ///   sent are forgotten, and those with the session are muted, answered
     ///   by the session as usual but never played, so nothing before it is
     ///   cut off.
+    /// - Its sentences are all answered and the sink still plays: when its
+    ///   audio is the last the sink was given, the sink is cleared. When
+    ///   later speech's audio is behind it, the sink is left alone: the sink
+    ///   does not say how far it has played, so clearing could cut off or
+    ///   repeat speech already heard; only its waiter ends.
     fn stop_say(&self, id: u64) {
         let mut guard = self.state();
         let st = &mut *guard;
+        let ours = |u: &Utterance| u.say == Some(id);
+        let queued = st.utterances.iter().any(ours);
+        // Its audio was the last written: clearing the sink cuts only it,
+        // and earlier audio still buffered.
+        let last = st.tail == Some(id);
+        let playing = !self.sink.is_idle();
+        let answered = st.says.get(&id).is_some_and(|r| r.remaining == 0 && r.first_audio.is_some());
+        if st.closed || !(queued || (playing && (last || answered))) {
+            return; // over
+        }
         if let Some(record) = st.says.get_mut(&id) {
             record.stopped = true;
         }
-        let ours = |u: &Utterance| u.say == Some(id);
-        if !st.closed && st.utterances.iter().any(ours) {
+        if last {
+            st.tail = None;
+            self.sink.clear();
+        }
+        if queued {
             match st.utterances.front() {
                 Some(front) if ours(front) && front.sent => {
-                    if front.heard {
-                        self.sink.clear();
-                    }
                     // The cancel ends what is muted too: it is not sent again.
                     st.utterances.retain(|u| !ours(u) && !u.muted);
                     st.cancels += 1;
@@ -308,6 +328,7 @@ impl Speak {
             reply: None,
             chunker: SentenceChunker::new(),
             says: HashMap::new(),
+            tail: None,
             watch: None,
             tts_cfg: cfg.clone(),
         };
@@ -617,7 +638,12 @@ impl SayStop {
     ///
     /// When the say is what is being synthesized or played, the sink is
     /// cleared and the synthesis cancelled, as [`SpeakHandle::stop`] does;
-    /// earlier audio still buffered in the sink goes with it.
+    /// earlier audio still buffered in the sink goes with it. That holds
+    /// once its sentences are synthesized and their audio still plays, as
+    /// long as nothing later has reached the sink. When later speech's
+    /// audio is already behind it, the sink is left alone and its audio
+    /// may play out: the sink does not say how far it has played, and
+    /// clearing it could cut off or repeat speech already heard.
     pub fn stop(&self) {
         if let Some(id) = self.id {
             self.shared.stop_say(id);
@@ -853,6 +879,7 @@ impl Pump {
             }
             watch = u.watch.take().filter(|w| w.first());
         }
+        st.tail = st.utterances.front().and_then(|u| u.say);
         if self.wav_path.is_some() {
             self.wav.extend_from_slice(&samples);
         }

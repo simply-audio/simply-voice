@@ -169,7 +169,12 @@ for every utterance. A `SpeakHandle` (cheap to clone) says things:
   or played, the sink is cleared (earlier audio still buffered goes with
   it), the session's work is cancelled, and every sentence queued after it
   is sent again, in order; none of those had audio, so none is heard twice.
-  When speech before it is still playing, nothing is cut off: its sentences
+  That holds once its sentences are synthesized and their audio still
+  plays, as long as its audio is the last the sink was given. When later
+  speech's audio is already behind it, the sink is left alone and its audio
+  may play out (the sink does not say how far it has played, so a clear
+  could cut off or repeat speech already heard); its `finished()` still
+  resolves stopped. When speech before it is still playing, nothing is cut off: its sentences
   not yet sent are forgotten, and those the session already has are
   answered as usual and never played. Never blocks; idempotent; a no-op
   once the say is over. A host asking a question aloud stops only the
