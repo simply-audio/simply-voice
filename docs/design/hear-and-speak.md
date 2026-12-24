@@ -77,6 +77,24 @@ turn is being transcribed is kept for the next.
   - Should the frames stop altogether, a timer counts the time as silence
     after 100 ms.
 
+### One utterance's timing
+
+`Hear::set_next_utterance_timing(UtteranceTiming { end_silence, hold })`
+gives the next utterance (the one in progress, if one is) its own timing,
+for a question whose answer may be long and paused; a `None` field keeps
+the configured value. `end_silence` replaces the speech detector's end
+silence (`SpeechDetector::set_end_silence`), which cuts a batch provider's
+utterance (Whisper) and ends the speech Hear closes a turn on; `hold`
+replaces the profile's hold after a provider's own end of turn (Kyutai,
+Gemini). The timing is used up once that utterance's speech is over (the
+detector cut it, or its turn ended), whatever its words turn out to be;
+an utterance the echo gate interrupts leaves it set. Then the configured
+values apply again. `clear_next_utterance_timing` forgets one not yet used,
+and a later set replaces it. The same session hears it, so nothing is
+reopened, and it is carried across a provider swap. A setting reaches the
+task ahead of anything heard after it. In hold-to-talk the release ends
+the utterance, so the next hold uses it up unchanged.
+
 Every `Listening` is closed by exactly one `Utterance` or `Discarded`
 (`ShortTap`, `NoAudio`, `Empty`, `Interrupted`, `Failed`). The other events
 are `Partial` (the utterance so far), `BargeIn`, `Transcribing`,
@@ -246,7 +264,10 @@ speech start and end out, on a clock the caller passes, so a pipeline is
 tested on explicit instants. `VoiceActivityDetector`, an energy-based state
 machine, is the one implementation today; `default_detector(&DetectorConfig)`
 picks it unless the config pins another (`end_silence` 500 ms, `pre_roll`
-300 ms by default). Hear takes a detector factory
+300 ms by default). `set_end_silence(Some(d))` changes the end silence
+from now on, speech in progress included, and `None` restores the built
+one; a detector with nothing to change ignores it (the trait's default).
+Hear takes a detector factory
 (`Hear::spawn_with_detector`), so a host can bring its own.
 
 ## Testing

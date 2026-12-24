@@ -288,6 +288,64 @@ async fn hear_forwards_languages_and_context_bias_on_open_reopen_and_swap() {
     assert_eq!(stt2.configs()[0].context_bias, vec!["SimplyVoice", "Voxtral"]);
 }
 
+/// Through Hear, with a batch provider: a pause the configured end
+/// silence would cut is kept in the next utterance under its own longer
+/// silence, and the utterance after it is cut at the pause again. One
+/// session hears all of it.
+#[tokio::test]
+async fn the_next_utterance_timing_keeps_a_pause_the_detector_would_cut() {
+    let stt = Arc::new(ScriptedStt::batch());
+    let mut r = rig::<()>(hands_free(vec![]), Arc::clone(&stt) as Arc<dyn StreamingStt>, BATCH, EchoGate::new(), Some(scripted(Duration::from_millis(100))));
+    r.hear.set_next_utterance_timing(crate::hear::UtteranceTiming { end_silence: Some(Duration::from_millis(800)), hold: None });
+    let paused = || louds(3).into_iter().chain(quiets(15)).chain(louds(3));
+    paced(&r, paused()).await;
+    let _quiet = keep_quiet(r.tx.clone(), TICK);
+    let seen = r.until_done().await;
+    assert_eq!(seen.last(), Some(&said(&words(1..=6))), "one utterance across the pause: {seen:?}");
+    _quiet.abort();
+
+    paced(&r, paused()).await;
+    let _quiet = keep_quiet(r.tx.clone(), TICK);
+    let first = r.until_done().await;
+    let second = r.until_done().await;
+    assert_eq!((first.last(), second.last()), (Some(&said(&words(7..=9))), Some(&said(&words(10..=12)))), "cut at the pause again");
+    assert_eq!(stt.opens(), 1, "no second session");
+}
+
+/// Through Hear, with a provider that ends turns and no hold of its own
+/// (Gemini): the next utterance is held for the words after its end of
+/// turn; the utterance after it is not.
+#[tokio::test]
+async fn the_next_utterance_timing_holds_a_turn_the_provider_ended() {
+    let (stt, mut sessions) = ScriptedStt::manual(true);
+    let stt = Arc::new(stt);
+    let mut r = rig::<()>(hands_free(vec![]), Arc::clone(&stt) as Arc<dyn StreamingStt>, ENDS_TURNS, EchoGate::new(), None);
+    let s = tokio::time::timeout(Duration::from_secs(5), sessions.recv()).await.unwrap().unwrap();
+    r.hear.set_next_utterance_timing(crate::hear::UtteranceTiming { end_silence: None, hold: Some(Duration::from_millis(300)) });
+    let _quiet = keep_quiet(r.tx.clone(), Duration::from_millis(1));
+    let turn = |first: &'static str, then: &'static str| {
+        [
+            SttEvent::SpeechStarted,
+            SttEvent::Final(first.into()),
+            SttEvent::TurnEnded { reason: TurnEnd::Silence },
+            SttEvent::SpeechStarted,
+            SttEvent::Final(then.into()),
+            SttEvent::TurnEnded { reason: TurnEnd::Silence },
+        ]
+    };
+    for ev in turn("w1", " w2") {
+        s.events.send(ev).await.unwrap();
+    }
+    let seen = r.until_done().await;
+    assert_eq!(seen.last(), Some(&said("w1 w2")), "held for the word after its end: {seen:?}");
+    for ev in turn("w3", " w4") {
+        s.events.send(ev).await.unwrap();
+    }
+    assert_eq!(r.until_done().await.last(), Some(&said("w3")), "no hold after");
+    assert_eq!(r.until_done().await.last(), Some(&said("w4")));
+    assert_eq!(stt.opens(), 1, "no second session");
+}
+
 // ---------------------------------------------------------------------------
 // The policy on an explicit clock
 // ---------------------------------------------------------------------------
@@ -295,6 +353,7 @@ async fn hear_forwards_languages_and_context_bias_on_open_reopen_and_swap() {
 mod policy {
     use super::*;
     use crate::hear::listener::{Listener, Step};
+    use crate::hear::UtteranceTiming;
 
     fn ms(t0: Instant, n: u64) -> Instant {
         t0 + Duration::from_millis(n)
@@ -460,5 +519,83 @@ mod policy {
         l.on_event(SttEvent::Final(" world.".into()), ms(t0, 350), false);
         let done = l.on_event(SttEvent::Flushed, ms(t0, 360), false);
         assert_eq!(outs(done), [said("Hello world.")]);
+    }
+
+    fn batch_listener() -> Listener<u64> {
+        let caps = SttCaps { ends_turns: false, eager_end: false, on_demand_flush: false, sample_rate: RATE };
+        let cfg = HearConfig { policy: Policy::HandsFree, ..HearConfig::default() };
+        Listener::new(&cfg, caps, BATCH, Box::new(ScriptedDetector::new(Duration::from_millis(100))))
+    }
+
+    /// The next utterance's end silence cuts it at the longer quiet; the
+    /// one after it is cut at the configured quiet again.
+    #[test]
+    fn the_next_utterance_ends_at_its_own_end_silence_then_the_configured_one() {
+        let t0 = Instant::now();
+        let mut l = batch_listener();
+        l.set_next_timing(Some(UtteranceTiming { end_silence: Some(Duration::from_millis(400)), hold: None }));
+        assert_eq!(outs(l.on_audio(&loud(RATE), &[], t0, false)), [E::Listening]);
+        // A pause longer than the configured 100 ms is not its end.
+        assert_eq!(outs(l.on_audio(&quiet(RATE), &[], ms(t0, 120), false)), []);
+        assert_eq!(outs(l.on_idle(ms(t0, 399), false)), []);
+        assert_eq!(outs(l.on_idle(ms(t0, 400), false)), [E::Transcribing]);
+        assert_eq!(l.next_timing(), None, "used up");
+        l.on_event(SttEvent::Final("long answer".into()), ms(t0, 450), false);
+        assert_eq!(outs(l.on_event(SttEvent::TurnEnded { reason: TurnEnd::Requested }, ms(t0, 450), false)), [said("long answer")]);
+
+        assert_eq!(outs(l.on_audio(&loud(RATE), &[], ms(t0, 1_000), false)), [E::Listening]);
+        assert_eq!(outs(l.on_audio(&quiet(RATE), &[], ms(t0, 1_100), false)), [E::Transcribing], "the configured 100 ms");
+    }
+
+    /// A cleared timing is never used; one the echo gate interrupts is kept.
+    #[test]
+    fn a_cleared_timing_is_not_used_and_an_interrupted_one_is_kept() {
+        let t0 = Instant::now();
+        let mut l = batch_listener();
+        let long = UtteranceTiming { end_silence: Some(Duration::from_millis(400)), hold: None };
+        l.set_next_timing(Some(long));
+        l.set_next_timing(None);
+        l.on_audio(&loud(RATE), &[], t0, false);
+        assert_eq!(outs(l.on_audio(&quiet(RATE), &[], ms(t0, 100), false)), [E::Transcribing]);
+        l.on_event(SttEvent::TurnEnded { reason: TurnEnd::Requested }, ms(t0, 150), false);
+
+        l.set_next_timing(Some(long));
+        l.on_audio(&loud(RATE), &[], ms(t0, 200), false);
+        assert_eq!(outs(l.on_audio(&loud(RATE), &[], ms(t0, 220), true)), [E::Gone(Discard::Interrupted)]);
+        assert_eq!(l.next_timing(), Some(long), "an interrupted utterance does not use it up");
+        l.on_audio(&loud(RATE), &[], ms(t0, 300), false);
+        assert_eq!(outs(l.on_audio(&quiet(RATE), &[], ms(t0, 400), false)), [], "still the longer silence");
+        assert_eq!(outs(l.on_idle(ms(t0, 700), false)), [E::Transcribing]);
+    }
+
+    /// The next utterance is held its own hold after the provider's end of
+    /// turn, measured in audio fed; the one after it the profile's.
+    #[test]
+    fn the_next_utterance_is_held_its_own_hold_then_the_profiles() {
+        let t0 = Instant::now();
+        let caps = SttCaps { ends_turns: true, eager_end: false, on_demand_flush: false, sample_rate: RATE };
+        let cfg = HearConfig { policy: Policy::HandsFree, barge_in: vec![], ..HearConfig::default() };
+        let mut l: Listener<u64> = Listener::new(&cfg, caps, KYUTAI, Box::new(ScriptedDetector::new(Duration::from_secs(5))));
+        let hold = Duration::from_millis(1_500);
+        l.set_next_timing(Some(UtteranceTiming { end_silence: None, hold: Some(hold) }));
+
+        let held_for = |l: &mut Listener<u64>, word: &str, t: Instant| -> u64 {
+            l.on_audio(&loud(RATE), &[], t, false);
+            l.on_event(SttEvent::SpeechStarted, t, false);
+            l.on_event(SttEvent::Final(word.into()), t, false);
+            assert_eq!(outs(l.on_event(SttEvent::TurnEnded { reason: TurnEnd::Silence }, t, false)), []);
+            for i in 1.. {
+                let out = outs(l.on_audio(&quiet(RATE), &[], t + Duration::from_millis(20 * i), false));
+                if out.iter().any(|e| matches!(e, E::Said(_))) {
+                    assert_eq!(out, [said(word)]);
+                    return 20 * i;
+                }
+                assert!(i < 1_000, "never ended");
+            }
+            unreachable!()
+        };
+        assert_eq!(held_for(&mut l, "first", t0), hold.as_millis() as u64, "its own hold");
+        assert_eq!(l.next_timing(), None);
+        assert_eq!(held_for(&mut l, "second", ms(t0, 10_000)), KYUTAI.hold.as_millis() as u64, "the profile's");
     }
 }

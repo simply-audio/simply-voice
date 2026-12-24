@@ -35,6 +35,8 @@ pub enum DetectorCall {
 #[derive(Clone)]
 pub struct ScriptedDetector {
     end_silence: Duration,
+    /// What [`SpeechDetector::set_end_silence`]`(None)` restores.
+    configured: Duration,
     /// The utterance so far and its last loud frame's time, while in speech.
     speech: Option<(Vec<i16>, Instant)>,
     calls: Arc<Mutex<Vec<DetectorCall>>>,
@@ -42,7 +44,7 @@ pub struct ScriptedDetector {
 
 impl ScriptedDetector {
     pub fn new(end_silence: Duration) -> Self {
-        Self { end_silence, speech: None, calls: Arc::default() }
+        Self { end_silence, configured: end_silence, speech: None, calls: Arc::default() }
     }
 
     /// Every call so far, from every clone.
@@ -92,6 +94,10 @@ impl SpeechDetector for ScriptedDetector {
     fn reset(&mut self) {
         self.log(DetectorCall::Reset);
         self.speech = None;
+    }
+
+    fn set_end_silence(&mut self, end_silence: Option<Duration>) {
+        self.end_silence = end_silence.unwrap_or(self.configured);
     }
 }
 

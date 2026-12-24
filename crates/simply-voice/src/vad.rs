@@ -33,6 +33,9 @@ enum State {
 pub struct VoiceActivityDetector {
     energy_threshold: f32,
     silence_duration_ms: u64,
+    /// The end silence it was built with, which
+    /// [`SpeechDetector::set_end_silence`]`(None)` restores.
+    configured_silence_ms: u64,
     speech_duration_ms: u64,
     /// Quiet this long ends a `PossibleSpeech` onset. Shorter dips (the gap
     /// between two words) keep it, so the first word is not thrown away.
@@ -54,6 +57,7 @@ impl VoiceActivityDetector {
         Self {
             energy_threshold: 0.01,
             silence_duration_ms: 500,
+            configured_silence_ms: 500,
             speech_duration_ms: 200,
             onset_dip_ms: 150,
             pre_roll_ms: 300,
@@ -69,6 +73,7 @@ impl VoiceActivityDetector {
     /// 500 ms by default.
     pub fn with_end_silence(mut self, silence: Duration) -> Self {
         self.silence_duration_ms = silence.as_millis() as u64;
+        self.configured_silence_ms = self.silence_duration_ms;
         self
     }
 
@@ -256,6 +261,14 @@ pub trait SpeechDetector: Send {
     fn silence(&mut self, now: Instant) -> Option<VadEvent>;
     /// Forget speech in progress; the next frame starts afresh.
     fn reset(&mut self);
+    /// End speech after `end_silence` of quiet from now on, speech in
+    /// progress included, instead of the end silence the detector was built
+    /// with; `None` restores that one. Hear calls it for one utterance's
+    /// timing. A detector without an end silence to change ignores it (the
+    /// default).
+    fn set_end_silence(&mut self, end_silence: Option<Duration>) {
+        let _ = end_silence;
+    }
 }
 
 impl SpeechDetector for VoiceActivityDetector {
@@ -269,6 +282,10 @@ impl SpeechDetector for VoiceActivityDetector {
 
     fn reset(&mut self) {
         VoiceActivityDetector::reset(self)
+    }
+
+    fn set_end_silence(&mut self, end_silence: Option<Duration>) {
+        self.silence_duration_ms = end_silence.map_or(self.configured_silence_ms, |d| d.as_millis() as u64);
     }
 }
 
@@ -459,5 +476,28 @@ mod tests {
         det.reset();
         assert_eq!(DetectorConfig::default().end_silence, Duration::from_millis(500));
         assert_eq!(cfg.kind, None);
+    }
+
+    /// A set end silence applies to speech in progress and after; `None`
+    /// restores the one the detector was built with.
+    #[test]
+    fn a_set_end_silence_holds_until_restored() {
+        let cfg = DetectorConfig { end_silence: Duration::from_millis(300), ..DetectorConfig::default() };
+        let mut det = default_detector(&cfg);
+        let talk = |det: &mut Box<dyn SpeechDetector>, t0: Instant| {
+            for i in 0..15 {
+                det.frame(&LOUD, t0 + Duration::from_millis(20 * i));
+            }
+            t0 + Duration::from_millis(280)
+        };
+        let t0 = Instant::now();
+        let last = talk(&mut det, t0);
+        det.set_end_silence(Some(Duration::from_millis(900)));
+        assert!(det.silence(last + Duration::from_millis(899)).is_none(), "the longer silence");
+        assert!(matches!(det.silence(last + Duration::from_millis(900)), Some(VadEvent::SpeechEnd(_))));
+        det.set_end_silence(None);
+        let last = talk(&mut det, t0 + Duration::from_secs(5));
+        assert!(det.silence(last + Duration::from_millis(299)).is_none());
+        assert!(matches!(det.silence(last + Duration::from_millis(300)), Some(VadEvent::SpeechEnd(_))), "back to its own");
     }
 }

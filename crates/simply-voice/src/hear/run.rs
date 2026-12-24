@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 
 use super::input::{Counters, InputRx};
 use super::listener::{Listener, Step};
-use super::{EchoGate, EchoPolicy, HearConfig, HearEvent, HearInput, MakeDetector, BACKLOG, IDLE_GAP, REOPEN_FIRST, REOPEN_MAX};
+use super::{EchoGate, EchoPolicy, HearConfig, HearEvent, HearInput, MakeDetector, UtteranceTiming, BACKLOG, IDLE_GAP, REOPEN_FIRST, REOPEN_MAX};
 use crate::audio::{samples_in, FRAME};
 use crate::providers::SttProfile;
 use crate::{SttEvent, SttInput, SttSession, StreamingStt, StreamingSttConfig};
@@ -52,6 +52,7 @@ enum Wake<S> {
     Reopened(anyhow::Result<SttSession>),
     SwapOpened(anyhow::Result<SttSession>),
     Swap(Option<Swap>),
+    Timing(Option<Option<UtteranceTiming>>),
     Input(Option<HearInput<S>>),
     Tick,
 }
@@ -121,8 +122,14 @@ impl<S: Clone + Eq + Send + 'static> Driver<S> {
         self.cfg.echo == EchoPolicy::WhileBusy && self.gate.is_closed()
     }
 
-    pub async fn run(mut self, mut input: InputRx<S>, mut swaps: mpsc::UnboundedReceiver<Swap>) {
+    pub async fn run(
+        mut self,
+        mut input: InputRx<S>,
+        mut swaps: mpsc::UnboundedReceiver<Swap>,
+        mut timings: mpsc::UnboundedReceiver<Option<UtteranceTiming>>,
+    ) {
         let mut swaps_open = true;
+        let mut timings_open = true;
         let mut timer = tokio::time::interval(FRAME);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -131,6 +138,8 @@ impl<S: Clone + Eq + Send + 'static> Driver<S> {
                 tokio::select! {
                     // Events first: a steady stream of frames must not starve them.
                     biased;
+                    // A timing set first applies to what is heard after it.
+                    timing = timings.recv(), if timings_open => Wake::Timing(timing),
                     ev = async { session.as_mut().expect("guarded").1.recv().await }, if session.is_some() => Wake::Event(ev),
                     ev = async { draining.front_mut().expect("guarded").recv().await }, if !draining.is_empty() => Wake::Drain(ev),
                     opened = async { reopen.as_mut().expect("guarded").await }, if reopen.is_some() => Wake::Reopened(opened),
@@ -176,6 +185,14 @@ impl<S: Clone + Eq + Send + 'static> Driver<S> {
                 }
                 Wake::Swap(None) => {
                     swaps_open = false;
+                    Vec::new()
+                }
+                Wake::Timing(Some(timing)) => {
+                    self.listener.set_next_timing(timing);
+                    Vec::new()
+                }
+                Wake::Timing(None) => {
+                    timings_open = false;
                     Vec::new()
                 }
                 Wake::Input(None) => return,
@@ -328,7 +345,10 @@ impl<S: Clone + Eq + Send + 'static> Driver<S> {
         }
         let ((stt, profile), session) = self.swap_ready.take().expect("checked");
         tracing::info!(ends_turns = stt.caps().ends_turns, "STT provider swapped");
+        let timing = self.listener.next_timing();
         self.listener = Listener::new(&self.cfg, stt.caps(), profile, (self.make)());
+        // A timing not yet used is for the next utterance, the new provider's.
+        self.listener.set_next_timing(timing);
         self.stt = stt;
         self.session = session;
         self.reopen = None;

@@ -19,7 +19,9 @@ use crate::vad::{SpeechDetector, VadEvent};
 use crate::{AudioChunk, SttCaps, SttEvent, SttInput, TurnEnd};
 
 use super::text::{has_words, Text};
-use super::{BargeInTrigger, Discard, HearConfig, HearEvent, Policy, Timing, Utterance, UtteranceMarks, SAME_SPEECH};
+use super::{
+    BargeInTrigger, Discard, HearConfig, HearEvent, Policy, Timing, Utterance, UtteranceMarks, UtteranceTiming, SAME_SPEECH,
+};
 
 /// Something to do next.
 #[derive(Debug)]
@@ -125,6 +127,8 @@ pub(crate) struct Listener<S> {
     timing: Timing,
     triggers: Triggers,
     detector: Box<dyn SpeechDetector>,
+    /// The next utterance's timing, until its speech is over.
+    next_timing: Option<UtteranceTiming>,
 
     // What was heard.
     heard: Vec<S>,
@@ -189,6 +193,7 @@ impl<S: Clone + Eq> Listener<S> {
             timing: cfg.timing,
             triggers: Triggers::new(&cfg.barge_in),
             detector,
+            next_timing: None,
             heard: Vec::new(),
             last_loud: None,
             tail_until: None,
@@ -213,6 +218,31 @@ impl<S: Clone + Eq> Listener<S> {
             held: None,
             releases: VecDeque::new(),
         }
+    }
+
+    /// Hear the next utterance with `timing` (`None`: the configured one).
+    pub fn set_next_timing(&mut self, timing: Option<UtteranceTiming>) {
+        self.next_timing = timing;
+        if !self.hold_mode {
+            self.detector.set_end_silence(timing.and_then(|t| t.end_silence));
+        }
+    }
+
+    /// The timing set for the next utterance and not yet used.
+    pub fn next_timing(&self) -> Option<UtteranceTiming> {
+        self.next_timing
+    }
+
+    /// An utterance's speech is over: the next one has the configured timing.
+    fn timing_used(&mut self) {
+        if self.next_timing.is_some() {
+            self.set_next_timing(None);
+        }
+    }
+
+    /// How long a turn the provider ended is held.
+    fn hold(&self) -> Duration {
+        self.next_timing.and_then(|t| t.hold).unwrap_or(self.profile.hold)
     }
 
     /// The policy wants a fresh session per hold, never a kept one.
@@ -393,6 +423,7 @@ impl<S: Clone + Eq> Listener<S> {
     pub fn on_release(&mut self, now: Instant) -> Vec<Step<S>> {
         let mut out = Vec::new();
         let Some(held) = self.held.take().filter(|_| self.hold_mode) else { return out };
+        self.timing_used();
         let speakers = std::mem::take(&mut self.heard);
         let last_loud = self.last_loud.take();
         if held.lost {
@@ -610,6 +641,7 @@ impl<S: Clone + Eq> Listener<S> {
                     return;
                 }
                 tracing::debug!(samples = samples.len(), "speech ended, transcribing");
+                self.timing_used();
                 self.listening = false;
                 self.pending.push_back(Pending {
                     speakers: std::mem::take(&mut self.heard),
@@ -787,7 +819,7 @@ impl<S: Clone + Eq> Listener<S> {
                     return;
                 }
                 self.text.absorb(&SttEvent::TurnEnded { reason });
-                let hold = self.samples(self.profile.hold) as u64;
+                let hold = self.samples(self.hold()) as u64;
                 if hold == 0 {
                     self.end_turn(reason, now, out);
                 } else {
@@ -827,6 +859,7 @@ impl<S: Clone + Eq> Listener<S> {
 
     /// The hands-free turn is over: its text, labelled with who was heard.
     fn end_turn(&mut self, reason: TurnEnd, now: Instant, out: &mut Vec<Step<S>>) {
+        self.timing_used();
         let text = std::mem::take(&mut self.text).shown();
         self.listening = false;
         self.hold_until = None;

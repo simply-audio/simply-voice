@@ -182,6 +182,22 @@ impl Default for Timing {
     }
 }
 
+/// Timing for one utterance, in place of the configured values: given to
+/// [`Hear::set_next_utterance_timing`] for, say, a question whose answer
+/// may be long and paused. A `None` field keeps the configured value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UtteranceTiming {
+    /// Quiet this long ends the speech, in place of
+    /// [`DetectorConfig::end_silence`]: the speech detector's end of speech,
+    /// which cuts a batch provider's utterance (Whisper) and ends a turn
+    /// Hear closes itself.
+    pub end_silence: Option<Duration>,
+    /// How long a turn the provider ended is held for more words, in place
+    /// of [`SttProfile::hold`] (Kyutai, Gemini and other turn-ending
+    /// providers).
+    pub hold: Option<Duration>,
+}
+
 /// How a [`Hear`] listens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HearConfig {
@@ -338,6 +354,7 @@ impl<S> HearRx<S> {
 pub struct Hear<S> {
     task: JoinHandle<()>,
     swaps: mpsc::UnboundedSender<(Arc<dyn StreamingStt>, SttProfile)>,
+    timings: mpsc::UnboundedSender<Option<UtteranceTiming>>,
     stats: Arc<input::Counters>,
     _speakers: std::marker::PhantomData<fn() -> S>,
 }
@@ -369,10 +386,11 @@ impl<S: Clone + Eq + Send + 'static> Hear<S> {
     ) -> (Self, HearRx<S>) {
         let (out, rx) = mpsc::unbounded_channel();
         let (swaps, swap_rx) = mpsc::unbounded_channel();
+        let (timings, timing_rx) = mpsc::unbounded_channel();
         let stats = input.counters();
         let driver = run::Driver::new(cfg, stt, profile, gate, make, out, Arc::clone(&stats));
-        let task = tokio::spawn(driver.run(input, swap_rx));
-        (Self { task, swaps, stats, _speakers: std::marker::PhantomData }, HearRx { rx })
+        let task = tokio::spawn(driver.run(input, swap_rx, timing_rx));
+        (Self { task, swaps, timings, stats, _speakers: std::marker::PhantomData }, HearRx { rx })
     }
 
     /// Hear through `stt` from the next turn on: its session opens beside the
@@ -381,6 +399,30 @@ impl<S: Clone + Eq + Send + 'static> Hear<S> {
     pub fn swap_stt(&self, stt: Arc<dyn StreamingStt>, profile: SttProfile) {
         if self.swaps.send((stt, profile)).is_err() {
             tracing::warn!("hear: provider not swapped, the task has stopped");
+        }
+    }
+
+    /// Hear the next utterance with `timing` (the one in progress, if
+    /// one is), then go back to the configured timing. The utterance is
+    /// over once its speech is: the detector cut it (a provider that
+    /// doesn't end turns) or its turn ended, whatever its words turn out to
+    /// be. An utterance the echo gate interrupts does not use it up. The
+    /// same session hears it: nothing is reopened. In hold-to-talk the
+    /// release ends the utterance, so the next hold uses it up unchanged.
+    /// A later call replaces one not yet used.
+    pub fn set_next_utterance_timing(&self, timing: UtteranceTiming) {
+        self.send_timing(Some(timing));
+    }
+
+    /// Forget a timing set by [`Hear::set_next_utterance_timing`] and not
+    /// yet used: the configured timing applies again from now on.
+    pub fn clear_next_utterance_timing(&self) {
+        self.send_timing(None);
+    }
+
+    fn send_timing(&self, timing: Option<UtteranceTiming>) {
+        if self.timings.send(timing).is_err() {
+            tracing::warn!("hear: timing not set, the task has stopped");
         }
     }
 
