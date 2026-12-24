@@ -194,7 +194,10 @@ pub struct UtteranceTiming {
     pub end_silence: Option<Duration>,
     /// How long a turn the provider ended is held for more words, in place
     /// of [`SttProfile::hold`] (Kyutai, Gemini and other turn-ending
-    /// providers).
+    /// providers). Unlike the profile's hold, it restarts: should the
+    /// provider hear speech start again during it, the utterance goes on and
+    /// its next end of turn is held again, so a speaker may pause more than
+    /// once. The utterance ends once a hold runs out.
     pub hold: Option<Duration>,
 }
 

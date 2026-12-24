@@ -86,7 +86,11 @@ the configured value. `end_silence` replaces the speech detector's end
 silence (`SpeechDetector::set_end_silence`), which cuts a batch provider's
 utterance (Whisper) and ends the speech Hear closes a turn on; `hold`
 replaces the profile's hold after a provider's own end of turn (Kyutai,
-Gemini). The timing is used up once that utterance's speech is over (the
+Gemini). Unlike the profile's hold, which runs out whatever follows (it
+only waits for a trailing word), this one restarts: a provider
+`SpeechStarted` during it clears it, the utterance goes on, and the next
+end of turn is held again, so a speaker may pause more than once and the
+utterance ends once a hold runs out. The timing is used up once that utterance's speech is over (the
 detector cut it, or its turn ended), whatever its words turn out to be;
 an utterance the echo gate interrupts leaves it set. Then the configured
 values apply again. `clear_next_utterance_timing` forgets one not yet used,

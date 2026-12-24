@@ -764,6 +764,12 @@ impl<S: Clone + Eq> Listener<S> {
             SttEvent::SpeechStarted => {
                 self.open = true;
                 self.went_on();
+                if self.next_timing.is_some_and(|t| t.hold.is_some()) && self.listening {
+                    // Under a timing's own hold the speaker went on after a
+                    // pause: the utterance goes on, and its next end of turn
+                    // is held again. The profile's hold is not restarted.
+                    self.hold_until = None;
+                }
                 self.listen(out);
             }
             SttEvent::Partial(_) if self.closed_early => {}

@@ -598,4 +598,54 @@ mod policy {
         assert_eq!(l.next_timing(), None);
         assert_eq!(held_for(&mut l, "second", ms(t0, 10_000)), KYUTAI.hold.as_millis() as u64, "the profile's");
     }
+
+    /// Under the timing's own hold, a speaker who goes on after a pause
+    /// restarts the hold: they talk for longer than the hold, and all of
+    /// it is one utterance. The next utterance has the profile's hold,
+    /// which talking again does not restart.
+    #[test]
+    fn talking_again_restarts_the_timings_hold_but_not_the_profiles() {
+        let t0 = Instant::now();
+        let caps = SttCaps { ends_turns: true, eager_end: false, on_demand_flush: false, sample_rate: RATE };
+        let cfg = HearConfig { policy: Policy::HandsFree, barge_in: vec![], ..HearConfig::default() };
+        let mut l: Listener<u64> = Listener::new(&cfg, caps, KYUTAI, Box::new(ScriptedDetector::new(Duration::from_secs(5))));
+        let hold = Duration::from_millis(300);
+        l.set_next_timing(Some(UtteranceTiming { end_silence: None, hold: Some(hold) }));
+        let mut t = t0;
+        let mut quiet_for = |l: &mut Listener<u64>, frames: u64| -> Vec<E> {
+            let mut out = Vec::new();
+            for _ in 0..frames {
+                t += Duration::from_millis(20);
+                out.extend(outs(l.on_audio(&quiet(RATE), &[], t, false)));
+            }
+            out
+        };
+
+        l.on_audio(&loud(RATE), &[], t0, false);
+        l.on_event(SttEvent::SpeechStarted, t0, false);
+        l.on_event(SttEvent::Final("w1".into()), t0, false);
+        assert_eq!(outs(l.on_event(SttEvent::TurnEnded { reason: TurnEnd::Silence }, t0, false)), []);
+        assert_eq!(quiet_for(&mut l, 10), [], "a pause inside the hold");
+        // Talking again, for three times the hold.
+        l.on_event(SttEvent::SpeechStarted, t0, false);
+        l.on_event(SttEvent::Final(" w2".into()), t0, false);
+        assert!(!quiet_for(&mut l, 45).iter().any(|e| matches!(e, E::Said(_))), "the hold was cleared");
+        l.on_event(SttEvent::Final(" w3".into()), t0, false);
+        assert_eq!(outs(l.on_event(SttEvent::TurnEnded { reason: TurnEnd::Silence }, t0, false)), []);
+        assert_eq!(quiet_for(&mut l, 14), [], "held again");
+        assert_eq!(quiet_for(&mut l, 1), [said("w1 w2 w3")], "after the hold, once");
+        assert_eq!(l.next_timing(), None, "used up");
+
+        // The next utterance: the profile's hold runs from its end of turn,
+        // talking again or not.
+        l.on_event(SttEvent::SpeechStarted, t0, false);
+        l.on_event(SttEvent::Final("w4".into()), t0, false);
+        assert_eq!(outs(l.on_event(SttEvent::TurnEnded { reason: TurnEnd::Silence }, t0, false)), []);
+        assert_eq!(quiet_for(&mut l, 10), []);
+        l.on_event(SttEvent::SpeechStarted, t0, false);
+        l.on_event(SttEvent::Final(" w5".into()), t0, false);
+        let frames = (KYUTAI.hold.as_millis() / 20) as u64;
+        assert_eq!(quiet_for(&mut l, frames - 11), []);
+        assert_eq!(quiet_for(&mut l, 1), [said("w4 w5")], "the profile's hold, not restarted");
+    }
 }
