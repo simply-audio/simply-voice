@@ -1,6 +1,6 @@
 [package]
 name = "simply-voice"
-version = "0.6.0"
+version = "0.6.1"
 edition = "2021"
 license = "MIT"
 description = "Voice providers: STT, TTS, realtime and VAD (Pocket TTS and Kyutai STT locally; Voxtral, Whisper, ElevenLabs, Gemini remotely)"

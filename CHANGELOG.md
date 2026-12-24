@@ -6,7 +6,9 @@ it is folded in here on landing.
 
 ## Unreleased
 
-#### Stop one spoken line without cutting off the rest, and give one answer longer to finish · 2026-12-24 08:42 · tnqwwtsn yprnurnr lxllxlnt
+## 0.6.1 · 2026-12-24
+
+#### Stop one spoken line without cutting off the rest, and give one answer longer to finish · 2026-12-24 08:42 · tnqwwtsn yprnurnr lxllxlnt nkyxmqpw
 
 `SpeakHandle::saying(text)` speaks a line as `say` does and hands back a
 `Saying` you can stop on its own (`stop()`, or a cloneable `SayStop` from
@@ -14,7 +16,10 @@ it is folded in here on landing.
 in progress and anything queued after it still play, and nothing queued
 before it is cut off. A voice host can now stop a question it is still
 asking when you start answering, and still say the rest of its reply
-("Sent."). `say` and `stop()` behave as before.
+("Sent."). The stop also silences the line once it is fully synthesized
+and still playing, as long as nothing later is queued behind its audio;
+when later speech's audio is already behind it, that speech plays on and the
+line's wait ends stopped. `say` and `stop()` behave as before.
 
 `Hear::set_next_utterance_timing(UtteranceTiming { end_silence, hold })`
 gives the next utterance its own end silence and hold, then goes back to the
