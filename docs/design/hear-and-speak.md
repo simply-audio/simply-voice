@@ -129,9 +129,10 @@ for every utterance. A `SpeakHandle` (cheap to clone) says things:
 | `flush()` | Speak the rest now (a tool call follows, or the text paused). The reply goes on, and its caps keep counting. |
 | `end_reply()` | The reply is complete; the next `text` starts a new one. |
 | `say(text)` | Speak a whole line after what is queued, cleaned like a reply but without its caps; resolves once heard or stopped, with how it went (`Spoken`). |
+| `saying(text)` | `say` with a stop of its own: queues now and returns a `Saying`; `finished()` waits as `say` does, `stop()` (or a `SayStop` from `stopper()`, cheap to clone) stops this text alone. |
 | `queue(text)` | `say`'s ordering without waiting. |
 | `stop()` | Silence now: clear the sink, cancel the synthesis in flight, drop everything queued, end every waiting `say`. Never blocks; idempotent. |
-| `epoch()` | Bumped by every `stop`: a change tells a speaker it was cut off. |
+| `epoch()` | Bumped by every `stop`, never by a `SayStop`: a change tells a speaker it was cut off. |
 | `speaking()` | A `Busy` from the first audio queued until the sink is idle: what an echo gate must not hear. |
 | `on_first_audio(f)` | Called once when the first watched speech is synthesized, and once when it starts playing: for timing a turn. |
 
@@ -140,6 +141,18 @@ for every utterance. A `SpeakHandle` (cheap to clone) says things:
   so nothing of what was stopped reaches the sink after `stop()` returns. It
   then cancels the TTS session's work and drops whatever arrives before the
   provider confirms; the session stays open.
+- **A say's own stop** (`SayStop::stop`) silences that text alone and
+  leaves the epoch, the reply in progress and all other speech alone; its
+  `finished()` resolves stopped. When the say is what is being synthesized
+  or played, the sink is cleared (earlier audio still buffered goes with
+  it), the session's work is cancelled, and every sentence queued after it
+  is sent again, in order; none of those had audio, so none is heard twice.
+  When speech before it is still playing, nothing is cut off: its sentences
+  not yet sent are forgotten, and those the session already has are
+  answered as usual and never played. Never blocks; idempotent; a no-op
+  once the say is over. A host asking a question aloud stops only the
+  question on a barge-in, so the reply that asked it still reads an
+  unmoved epoch and goes on.
 - **The session** is reopened at the next sentence if it closes (the
   utterances it owed are reported failed), preserving its `StreamingTtsConfig`.
   `Speak::rebind` opens one with another provider or voice (keeping the other

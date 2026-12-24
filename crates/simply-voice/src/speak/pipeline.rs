@@ -43,7 +43,8 @@ pub struct Spoken {
     pub first_audio: Option<Duration>,
     /// Sentences that failed to synthesize, with why; the others played.
     pub failed: Vec<String>,
-    /// Ended early, by [`SpeakHandle::stop`] or by the [`Speak`] closing.
+    /// Ended early: by [`SpeakHandle::stop`], by its own [`SayStop::stop`]
+    /// ([`Saying::stop`]), or by the [`Speak`] closing.
     pub stopped: bool,
 }
 
@@ -84,6 +85,9 @@ struct Utterance {
     heard: bool,
     /// The first-audio watch set when it was queued.
     watch: Option<Arc<Watch>>,
+    /// Its say was stopped while it was with the session: the session
+    /// answers it as usual, and its audio is dropped.
+    muted: bool,
 }
 
 /// What a waiting [`SpeakHandle::say`] reads.
@@ -93,6 +97,8 @@ struct SayRecord {
     remaining: usize,
     failed: Vec<String>,
     first_audio: Option<Duration>,
+    /// Stopped on its own ([`SayStop::stop`]).
+    stopped: bool,
 }
 
 struct State {
@@ -148,7 +154,7 @@ impl Shared {
             let id = st.next_id;
             st.next_id += 1;
             let watch = st.watch.clone();
-            st.utterances.push_back(Utterance { id, text: text.clone(), say, sent: false, heard: false, watch });
+            st.utterances.push_back(Utterance { id, text: text.clone(), say, sent: false, heard: false, watch, muted: false });
             // The pump only ends with the `Speak`, which closes the state first.
             let _ = self.cmds.send(Cmd::Sentence { id, text });
         }
@@ -173,6 +179,55 @@ impl Shared {
             let _ = self.cmds.send(Cmd::Cancel);
         }
         drop(st);
+        self.changed.notify_waiters();
+    }
+
+    /// Stop one say's speech, and only it: its sentences are dropped and
+    /// its waiter ends; the epoch stays. Under the lock, as [`Shared::stop`].
+    ///
+    /// - The say is the oldest utterance and with the session (being
+    ///   synthesized, or playing): the sink is cleared if it has its audio,
+    ///   the session's work is cancelled, and every other sentence still
+    ///   owed is sent again, in order. None of those has audio yet, so none
+    ///   is heard twice.
+    /// - Otherwise speech before it is still playing: its sentences not yet
+    ///   sent are forgotten, and those with the session are muted, answered
+    ///   by the session as usual but never played, so nothing before it is
+    ///   cut off.
+    fn stop_say(&self, id: u64) {
+        let mut guard = self.state();
+        let st = &mut *guard;
+        if let Some(record) = st.says.get_mut(&id) {
+            record.stopped = true;
+        }
+        let ours = |u: &Utterance| u.say == Some(id);
+        if !st.closed && st.utterances.iter().any(ours) {
+            match st.utterances.front() {
+                Some(front) if ours(front) && front.sent => {
+                    if front.heard {
+                        self.sink.clear();
+                    }
+                    // The cancel ends what is muted too: it is not sent again.
+                    st.utterances.retain(|u| !ours(u) && !u.muted);
+                    st.cancels += 1;
+                    let _ = self.cmds.send(Cmd::Cancel);
+                    for u in st.utterances.iter_mut() {
+                        u.sent = false;
+                        let _ = self.cmds.send(Cmd::Sentence { id: u.id, text: u.text.clone() });
+                    }
+                }
+                _ => {
+                    st.utterances.retain(|u| !ours(u) || u.sent);
+                    for u in st.utterances.iter_mut().filter(|u| ours(u)) {
+                        u.muted = true;
+                    }
+                }
+            }
+            if st.utterances.iter().all(|u| u.muted) {
+                self.sink.more_coming(false);
+            }
+        }
+        drop(guard);
         self.changed.notify_waiters();
     }
 
@@ -369,48 +424,48 @@ impl SpeakHandle {
 
     /// Speak `text` whole, after what is queued, cleaned like a reply but
     /// without its caps. Resolves once it has been heard (its sentences are
-    /// answered and the sink is idle) or stopped.
+    /// answered and the sink is idle) or stopped. [`SpeakHandle::saying`]
+    /// is the same with a stop of its own.
     pub async fn say(&self, text: &str) -> Spoken {
+        self.saying(text).finished().await
+    }
+
+    /// Queue `text` as [`SpeakHandle::say`] does, now, and return the say
+    /// in flight: [`Saying::finished`] waits for it as `say` does, and
+    /// [`Saying::stop`] (or a [`SayStop`] from [`Saying::stopper`]) stops
+    /// this text alone. The epoch stays, the reply in progress and other
+    /// speech queued before or after it still play, so a speaker watching
+    /// the epoch is not told it was cut off.
+    pub fn saying(&self, text: &str) -> Saying {
         let sentences = self.say_sentences(text);
-        let mut spoken = Spoken { sentences: sentences.len(), ..Spoken::default() };
-        if sentences.is_empty() {
-            return spoken;
-        }
-        let (epoch, id) = {
-            let mut st = self.shared.state();
-            if st.closed {
-                spoken.stopped = true;
-                return spoken;
-            }
-            let id = st.next_id;
-            st.next_id += 1;
-            let record = SayRecord { started: Instant::now(), remaining: sentences.len(), failed: Vec::new(), first_audio: None };
-            st.says.insert(id, record);
-            self.shared.enqueue(&mut st, sentences, Some(id));
-            (st.epoch, id)
+        let mut saying = Saying {
+            shared: Arc::clone(&self.shared),
+            id: None,
+            epoch: 0,
+            spoken: Spoken { sentences: sentences.len(), ..Spoken::default() },
         };
-        let _forget = ForgetSay { shared: &self.shared, id };
-        loop {
-            let woken = self.shared.changed.notified();
-            tokio::pin!(woken);
-            woken.as_mut().enable();
-            {
-                let st = self.shared.state();
-                let stopped = st.epoch != epoch;
-                let record = &st.says[&id];
-                if stopped || (record.remaining == 0 && self.shared.sink.is_idle()) {
-                    spoken.failed = record.failed.clone();
-                    spoken.first_audio = record.first_audio;
-                    spoken.stopped = stopped;
-                    tracing::debug!(?spoken, "spoken");
-                    return spoken;
-                }
-            }
-            tokio::select! {
-                _ = woken => {}
-                _ = tokio::time::sleep(POLL) => {}
-            }
+        if sentences.is_empty() {
+            return saying;
         }
+        let mut st = self.shared.state();
+        if st.closed {
+            saying.spoken.stopped = true;
+            return saying;
+        }
+        let id = st.next_id;
+        st.next_id += 1;
+        let record = SayRecord {
+            started: Instant::now(),
+            remaining: sentences.len(),
+            failed: Vec::new(),
+            first_audio: None,
+            stopped: false,
+        };
+        st.says.insert(id, record);
+        self.shared.enqueue(&mut st, sentences, Some(id));
+        saying.id = Some(id);
+        saying.epoch = st.epoch;
+        saying
     }
 
     /// Queue `text` whole, after what is queued, cleaned as
@@ -484,15 +539,89 @@ impl SpeakHandle {
     }
 }
 
-/// Removes a say's record when the say ends, however it ends.
-struct ForgetSay<'a> {
-    shared: &'a Shared,
-    id: u64,
+/// One [`SpeakHandle::saying`] in flight. Dropping it stops waiting, not
+/// the speech: that goes on unless stopped.
+pub struct Saying {
+    shared: Arc<Shared>,
+    /// `None`: nothing was queued (no sentences, or the [`Speak`] closed).
+    id: Option<u64>,
+    /// The epoch when it was queued: a change is a [`SpeakHandle::stop`].
+    epoch: u64,
+    /// What is known so far.
+    spoken: Spoken,
 }
 
-impl Drop for ForgetSay<'_> {
+impl Saying {
+    /// A stop for this say alone, for whoever must stop it while another
+    /// task waits on [`Saying::finished`]; cheap to clone.
+    pub fn stopper(&self) -> SayStop {
+        SayStop { shared: Arc::clone(&self.shared), id: self.id }
+    }
+
+    /// Stop this say alone; see [`SayStop::stop`].
+    pub fn stop(&self) {
+        self.stopper().stop();
+    }
+
+    /// Resolves once the say has been heard (its sentences are answered and
+    /// the sink is idle) or stopped, with how it went.
+    pub async fn finished(mut self) -> Spoken {
+        let Some(id) = self.id else { return std::mem::take(&mut self.spoken) };
+        loop {
+            let woken = self.shared.changed.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            {
+                let st = self.shared.state();
+                let record = &st.says[&id];
+                let stopped = st.epoch != self.epoch || record.stopped;
+                if stopped || (record.remaining == 0 && self.shared.sink.is_idle()) {
+                    self.spoken.failed = record.failed.clone();
+                    self.spoken.first_audio = record.first_audio;
+                    self.spoken.stopped = stopped;
+                    tracing::debug!(spoken = ?self.spoken, "spoken");
+                    drop(st);
+                    return std::mem::take(&mut self.spoken);
+                }
+            }
+            tokio::select! {
+                _ = woken => {}
+                _ = tokio::time::sleep(POLL) => {}
+            }
+        }
+    }
+}
+
+impl Drop for Saying {
     fn drop(&mut self) {
-        self.shared.state().says.remove(&self.id);
+        if let Some(id) = self.id {
+            self.shared.state().says.remove(&id);
+        }
+    }
+}
+
+/// Stops one [`Saying`] and nothing else; cheap to clone.
+#[derive(Clone)]
+pub struct SayStop {
+    shared: Arc<Shared>,
+    id: Option<u64>,
+}
+
+impl SayStop {
+    /// Silence this say now, and only it: none of its sentences plays after
+    /// this returns, and its [`Saying::finished`] resolves stopped. The
+    /// epoch stays, and other speech still plays: speech queued before it
+    /// is not cut off, what was queued after it follows, and the reply in
+    /// progress goes on. Never blocks; idempotent, and a no-op once the say
+    /// is over.
+    ///
+    /// When the say is what is being synthesized or played, the sink is
+    /// cleared and the synthesis cancelled, as [`SpeakHandle::stop`] does;
+    /// earlier audio still buffered in the sink goes with it.
+    pub fn stop(&self) {
+        if let Some(id) = self.id {
+            self.shared.stop_say(id);
+        }
     }
 }
 
@@ -687,7 +816,9 @@ impl Pump {
         }
         self.queue(&mut guard, tail, rate);
         let st = &mut *guard;
+        let mut muted = false;
         if let Some(u) = st.utterances.pop_front() {
+            muted = u.muted;
             if let Some(e) = &error {
                 tracing::warn!(sentence = %u.text, "tts: {e}");
             }
@@ -698,20 +829,20 @@ impl Pump {
                 }
             }
         }
-        if st.utterances.is_empty() {
+        if st.utterances.iter().all(|u| u.muted) {
             shared.sink.more_coming(false);
         }
         drop(guard);
         shared.changed.notify_waiters();
         let wav = std::mem::take(&mut self.wav);
-        if let (None, Some(path)) = (&error, &self.wav_path) {
+        if let (None, false, Some(path)) = (&error, muted, &self.wav_path) {
             write_wav(path.clone(), wav, rate);
         }
     }
 
     /// Queue `samples` on the sink, under the lock `stop` takes.
     fn queue(&mut self, st: &mut State, samples: Vec<f32>, rate: u32) {
-        if samples.is_empty() {
+        if samples.is_empty() || st.utterances.front().is_some_and(|u| u.muted) {
             return;
         }
         let mut watch = None;

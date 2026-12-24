@@ -448,6 +448,129 @@ async fn audio_before_cancelled_never_plays() {
     assert!(sink.samples()[4_800..].iter().all(|s| *s == 0.25), "the new speech, none of the old");
 }
 
+/// Stopping one say, while it plays, silences it alone: the epoch stays,
+/// the speech queued after it is sent again and plays, the reply in
+/// progress goes on, and a later say plays.
+#[tokio::test]
+async fn stopping_one_say_while_it_plays_silences_only_it() {
+    let sink = Arc::new(RecordingSink::instant());
+    let (_tts, _sessions, sp, mut far) = manual(AudioFormat::f32(24_000), sink.clone()).await;
+    let h = sp.handle();
+    h.text("I will send it").await;
+    let question = h.saying("Send the mail?");
+    assert_eq!(h.queue("Other speech."), 1);
+    expect_inputs(
+        &mut far,
+        &[
+            TtsInput::Text("Send the mail?".into()),
+            TtsInput::Flush,
+            TtsInput::Text("Other speech.".into()),
+            TtsInput::Flush,
+        ],
+    )
+    .await;
+    far.events.send(audio(480, 0.5)).await.unwrap();
+    until("the question's audio", || sink.samples().len() == 480).await;
+
+    let epoch = h.epoch();
+    let stop = question.stopper();
+    let waiting = tokio::spawn(question.finished());
+    stop.stop();
+    assert_eq!(sink.clears(), 1, "its audio is cleared before stop returns");
+    assert_eq!(h.epoch(), epoch, "the epoch stays");
+    let spoken = tokio::time::timeout(Duration::from_secs(1), waiting).await.unwrap().unwrap();
+    assert!(spoken.stopped);
+    expect_inputs(&mut far, &[TtsInput::Cancel, TtsInput::Text("Other speech.".into()), TtsInput::Flush]).await;
+
+    // The question's audio before the cancel is answered never plays.
+    far.events.send(audio(480, 0.5)).await.unwrap();
+    far.events.send(TtsEvent::UtteranceDone).await.unwrap();
+    far.events.send(TtsEvent::Cancelled).await.unwrap();
+    far.events.send(audio(480, 0.25)).await.unwrap();
+    far.events.send(TtsEvent::UtteranceDone).await.unwrap();
+    until("the speech after it", || sink.samples().len() == 960).await;
+    assert!(sink.samples()[480..].iter().all(|s| *s == 0.25), "only the speech after it");
+
+    // The reply in progress goes on; a later say plays.
+    h.text(" now. ").await;
+    h.end_reply().await;
+    expect_inputs(&mut far, &[TtsInput::Text("I will send it now.".into()), TtsInput::Flush]).await;
+    far.events.send(audio(480, 0.75)).await.unwrap();
+    far.events.send(TtsEvent::UtteranceDone).await.unwrap();
+    let later = tokio::spawn({
+        let h = h.clone();
+        async move { h.say("Sent.").await }
+    });
+    expect_inputs(&mut far, &[TtsInput::Text("Sent.".into()), TtsInput::Flush]).await;
+    far.events.send(audio(480, 1.0)).await.unwrap();
+    far.events.send(TtsEvent::UtteranceDone).await.unwrap();
+    let spoken = tokio::time::timeout(Duration::from_secs(1), later).await.unwrap().unwrap();
+    assert!(!spoken.stopped && spoken.failed.is_empty());
+    assert_eq!(sink.samples().len(), 1_920);
+    assert_eq!(h.epoch(), epoch);
+    stop.stop();
+    assert_eq!(sink.clears(), 1, "a stop once the say is over does nothing");
+}
+
+/// Stopping a say queued behind speech still playing cuts nothing off: the
+/// session still answers its sentence, whose audio is dropped, and the
+/// speech after it plays.
+#[tokio::test]
+async fn stopping_a_say_waiting_its_turn_cuts_nothing_before_it() {
+    let sink = Arc::new(RecordingSink::instant());
+    let (_tts, _sessions, sp, mut far) = manual(AudioFormat::f32(24_000), sink.clone()).await;
+    let h = sp.handle();
+    let first = tokio::spawn({
+        let h = h.clone();
+        async move { h.say("First.").await }
+    });
+    expect_inputs(&mut far, &[TtsInput::Text("First.".into()), TtsInput::Flush]).await;
+    let second = h.saying("Second.");
+    h.queue("Third.");
+    expect_inputs(
+        &mut far,
+        &[TtsInput::Text("Second.".into()), TtsInput::Flush, TtsInput::Text("Third.".into()), TtsInput::Flush],
+    )
+    .await;
+    far.events.send(audio(480, 0.25)).await.unwrap();
+    until("the first audio", || sink.samples().len() == 480).await;
+
+    let epoch = h.epoch();
+    second.stop();
+    assert_eq!(sink.clears(), 0, "nothing playing is cut off");
+    assert_eq!(h.epoch(), epoch);
+    assert!(tokio::time::timeout(Duration::from_secs(1), second.finished()).await.unwrap().stopped);
+
+    for level in [0.25, 0.5, 0.75] {
+        if level != 0.25 {
+            far.events.send(audio(480, level)).await.unwrap();
+        }
+        far.events.send(TtsEvent::UtteranceDone).await.unwrap();
+    }
+    let spoken = tokio::time::timeout(Duration::from_secs(1), first).await.unwrap().unwrap();
+    assert!(!spoken.stopped, "the speech before it was not stopped");
+    until("the third", || sink.samples().len() == 960).await;
+    settle().await;
+    let samples = sink.samples();
+    assert!(samples[..480].iter().all(|s| *s == 0.25) && samples[480..].iter().all(|s| *s == 0.75));
+    assert_eq!(samples.len(), 960, "the stopped say never played");
+}
+
+/// A say not yet with any session is just forgotten.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stopping_a_say_not_yet_sent_forgets_it() {
+    let (tts, _sink, sp, first) = stalled().await;
+    let h = sp.handle();
+    let second = h.saying(SECOND);
+    second.stop();
+    assert!(second.finished().await.stopped);
+    assert_eq!(h.epoch(), 0);
+    assert!(!first.is_finished(), "the stalled say goes on");
+    h.stop();
+    stops_in_time(first, Instant::now()).await;
+    assert!(!tts.said().contains(&SECOND.to_string()));
+}
+
 // ---- Speaking, resampling, the WAV ----
 
 #[tokio::test]
